@@ -1,197 +1,319 @@
-import { useState } from 'react';
-import {
-  usePlanta,
-  USUARIOS_OFICIALES,
-  NOMBRES_ROLES,
-  CATALOGO_MODELOS,
-  CATALOGO_COLORES,
-  CATALOGO_CLIENTES,
-  CATALOGO_DEFECTOS_OFICIALES,
-} from '../context/PlantaContext';
+import React, { useEffect, useState } from 'react';
+import { usePlanta, NOMBRES_ROLES } from '../context/PlantaContext';
+import { adminApi, descargarArchivo, type ApiRow, type ResumenSistema, type TipoCatalogo } from '../services/apiClient';
+import { formatearCambio } from '../utils/formatoAuditoria';
 
 type TabSistema = 'dashboard' | 'usuarios' | 'catalogos' | 'parametros' | 'bitacora' | 'respaldos';
 
+interface Usuario {
+  id: number;
+  nomina: string;
+  nombre_completo: string;
+  usuario_login: string;
+  id_rol: number;
+  activo: boolean;
+}
+
+type TipoCampo = 'texto' | 'numero' | 'si_no' | 'opciones';
+
+// RF-32: campos editables de cada catálogo (los mismos que valida el backend)
+const CAMPOS_CATALOGO: Record<TipoCatalogo, Array<{ campo: string; etiqueta: string; tipo: TipoCampo; opciones?: string[] }>> = {
+  modelos: [
+    { campo: 'nombre_modelo', etiqueta: 'MODELO', tipo: 'texto' },
+    { campo: 'capacidad_caja', etiqueta: 'PIEZAS POR CAJA', tipo: 'numero' },
+    { campo: 'descripcion', etiqueta: 'DESCRIPCIÓN', tipo: 'texto' },
+  ],
+  colores: [{ campo: 'nombre_color', etiqueta: 'COLOR', tipo: 'texto' }],
+  clientes: [
+    { campo: 'nombre_cliente', etiqueta: 'CLIENTE', tipo: 'texto' },
+    { campo: 'tipo_cliente', etiqueta: 'TIPO', tipo: 'texto' },
+    { campo: 'permite_mezcla_colores', etiqueta: 'MEZCLA DE COLORES', tipo: 'si_no' },
+    { campo: 'requiere_etiqueta', etiqueta: 'REQUIERE ETIQUETA', tipo: 'si_no' },
+    { campo: 'requisitos_empaque', etiqueta: 'REQUISITOS DE EMPAQUE', tipo: 'texto' },
+  ],
+  defectos: [
+    { campo: 'categoria', etiqueta: 'CATEGORÍA', tipo: 'opciones', opciones: ['Apariencia', 'Funcional', 'Identificación', 'Empaque'] },
+    { campo: 'descripcion', etiqueta: 'DESCRIPCIÓN', tipo: 'texto' },
+    { campo: 'severidad', etiqueta: 'SEVERIDAD', tipo: 'opciones', opciones: ['Crítico', 'Mayor', 'Menor'] },
+  ],
+};
+
+const formatoFecha = (v: unknown) => String(v ?? '').replace('T', ' ').substring(0, 16);
+
 export default function ConfiguracionStation() {
   const {
-    sesion,
-    bitacora,
     modoMantenimiento,
     mensajeMantenimiento,
     setModoMantenimiento,
+    recargarCatalogos,
   } = usePlanta();
 
   const [pestaña, setPestaña] = useState<TabSistema>('dashboard');
   const [nuevoMensajeMantenimiento, setNuevoMensajeMantenimiento] = useState(mensajeMantenimiento);
-  const [mensajeLocal, setMensajeLocal] = useState<string | null>(null);
+  const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
+  const avisar = (tipo: 'ok' | 'err', texto: string) => setMensaje({ tipo, texto });
 
-  // Estado local Gestión de Usuarios (Pág. 11 arriba)
-  const [usuariosLista, setUsuariosLista] = useState(
-    USUARIOS_OFICIALES.map((u) => ({ ...u, activo: true }))
-  );
+  // ---------------------------------------------------------------- Monitoreo (datos reales)
+  const [resumen, setResumen] = useState<ResumenSistema | null>(null);
+  const [errorResumen, setErrorResumen] = useState<string | null>(null);
+  useEffect(() => {
+    if (pestaña !== 'dashboard') return;
+    let vigente = true;
+    adminApi.getResumen().then((res) => {
+      if (!vigente) return;
+      if (res.ok) {
+        setResumen(res.data);
+        setErrorResumen(null);
+      } else {
+        setErrorResumen(res.error);
+      }
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [pestaña, modoMantenimiento]);
+
+  // ---------------------------------------------------------------- Usuarios (RF-32)
+  const [usuarios, setUsuarios] = useState<Usuario[]>([]);
+  const [versionUsuarios, setVersionUsuarios] = useState(0);
   const [busquedaUsuario, setBusquedaUsuario] = useState('');
   const [modalUsuario, setModalUsuario] = useState(false);
-  const [editUsuarioNomina, setEditUsuarioNomina] = useState<string | null>(null);
+  const [usuarioEditando, setUsuarioEditando] = useState<Usuario | null>(null);
   const [formNomina, setFormNomina] = useState('');
   const [formNombre, setFormNombre] = useState('');
   const [formLogin, setFormLogin] = useState('');
   const [formRol, setFormRol] = useState<number>(1);
-  const [formActivo, setFormActivo] = useState<boolean>(true);
+  const [formContrasena, setFormContrasena] = useState('');
 
-  // Estado local Catálogos Maestros (Pág. 11 abajo)
-  const [subTabCatalogo, setSubTabCatalogo] = useState<'modelos' | 'colores' | 'clientes' | 'defectos'>('modelos');
-  const [modelosLista, setModelosLista] = useState(CATALOGO_MODELOS);
-  const [busquedaModelo, setBusquedaModelo] = useState('');
-  const [modalModelo, setModalModelo] = useState(false);
-  const [editModeloId, setEditModeloId] = useState<number | null>(null);
-  const [formModeloNombre, setFormModeloNombre] = useState('');
-  const [formModeloCap, setFormModeloCap] = useState(12);
-  const [formModeloDesc, setFormModeloDesc] = useState('');
+  useEffect(() => {
+    let vigente = true;
+    adminApi.getUsuarios().then((res) => {
+      if (!vigente) return;
+      if (res.ok) {
+        setUsuarios(
+          res.data.map((u: ApiRow) => ({
+            id: Number(u.id),
+            nomina: String(u.nomina),
+            nombre_completo: String(u.nombre_completo),
+            usuario_login: String(u.usuario_login),
+            id_rol: Number(u.id_rol),
+            activo: Boolean(u.activo),
+          }))
+        );
+      } else {
+        setMensaje({ tipo: 'err', texto: res.error });
+      }
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [versionUsuarios]);
 
-  // Estado local Reglas de Empaque (Pág. 12 arriba)
-  const [reglasEmpaque, setReglasEmpaque] = useState<Record<string, number>>({
-    'NS-MINI': 12,
-    'NS-SPORT': 8,
-    'NS-PRO': 6,
-    'NS-MAX': 4,
-  });
-
-  // Estado local Filtros Bitácora (Pág. 12 abajo)
-  const [filtroBitFecha, setFiltroBitFecha] = useState('');
-  const [filtroBitUsuario, setFiltroBitUsuario] = useState('');
-  const [filtroBitModulo, setFiltroBitModulo] = useState('');
-
-  // Estado local Respaldos Manuales (Pág. 10 arriba)
-  const [respaldos, setRespaldos] = useState([
-    { fecha: '01/Oct/2026 17:45', usuario: 'admin_ns', resultado: 'EXITOSO' as const },
-    { fecha: '30/Sep/2026 17:30', usuario: 'admin_ns', resultado: 'EXITOSO' as const },
-    { fecha: '29/Sep/2026 18:01', usuario: 'admin_ns', resultado: 'FALLIDO' as const },
-  ]);
-
-  const usuariosFiltrados = usuariosLista.filter((u) => {
+  const usuariosFiltrados = usuarios.filter((u) => {
     const q = busquedaUsuario.trim().toLowerCase();
-    return !q || u.nomina.toLowerCase().includes(q) || u.nombre_completo.toLowerCase().includes(q);
+    return !q || u.nomina.toLowerCase().includes(q) || u.nombre_completo.toLowerCase().includes(q) || u.usuario_login.toLowerCase().includes(q);
   });
 
-  const modelosFiltrados = modelosLista.filter((m) => {
-    const q = busquedaModelo.trim().toLowerCase();
-    return !q || m.nombre_modelo.toLowerCase().includes(q) || (m.descripcion || '').toLowerCase().includes(q);
-  });
-
-  const bitacoraFiltrada = bitacora.filter((b) => {
-    const matchFecha = !filtroBitFecha || b.fecha.includes(filtroBitFecha);
-    const matchUsr = !filtroBitUsuario || b.usuario_nombre === filtroBitUsuario;
-    const matchMod = !filtroBitModulo || b.modulo === filtroBitModulo;
-    return matchFecha && matchUsr && matchMod;
-  });
-
-  const abrirModalUsuario = (u?: (typeof usuariosLista)[number]) => {
-    if (u) {
-      setEditUsuarioNomina(u.nomina);
-      setFormNomina(u.nomina);
-      setFormNombre(u.nombre_completo);
-      setFormLogin(u.usuario_login);
-      setFormRol(u.id_rol);
-      setFormActivo(u.activo);
-    } else {
-      setEditUsuarioNomina(null);
-      setFormNomina(`NS-OP-00${usuariosLista.length + 1}`);
-      setFormNombre('');
-      setFormLogin('');
-      setFormRol(1);
-      setFormActivo(true);
-    }
+  const abrirModalUsuario = (u?: Usuario) => {
+    setUsuarioEditando(u ?? null);
+    setFormNomina(u?.nomina ?? '');
+    setFormNombre(u?.nombre_completo ?? '');
+    setFormLogin(u?.usuario_login ?? '');
+    setFormRol(u?.id_rol ?? 1);
+    setFormContrasena('');
     setModalUsuario(true);
   };
 
-  const guardarUsuarioModal = (e: React.FormEvent) => {
+  const guardarUsuarioModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editUsuarioNomina) {
-      setUsuariosLista((prev) =>
-        prev.map((u) =>
-          u.nomina === editUsuarioNomina
-            ? { ...u, nomina: formNomina, nombre_completo: formNombre, usuario_login: formLogin, id_rol: formRol, activo: formActivo }
-            : u
-        )
-      );
-      setMensajeLocal(`Usuario ${formNomina} actualizado en vista administrativa.`);
-    } else {
-      setUsuariosLista((prev) => [
-        ...prev,
-        {
-          id: prev.length + 100,
-          nomina: formNomina,
-          nombre_completo: formNombre,
-          usuario_login: formLogin,
-          id_rol: formRol,
-          activo: formActivo,
-        },
-      ]);
-      setMensajeLocal(`Usuario ${formNomina} agregado a la lista.`);
+    const datos = { nomina: formNomina.trim(), nombre_completo: formNombre.trim(), usuario_login: formLogin.trim(), id_rol: formRol };
+    const res = usuarioEditando
+      ? await adminApi.actualizarUsuario(usuarioEditando.id, { ...datos, ...(formContrasena ? { contrasena: formContrasena } : {}) })
+      : await adminApi.crearUsuario({ ...datos, contrasena: formContrasena });
+    if (!res.ok) {
+      avisar('err', res.error);
+      return;
     }
+    avisar('ok', usuarioEditando ? `Usuario ${datos.usuario_login} actualizado.` : `Usuario ${datos.usuario_login} creado.`);
     setModalUsuario(false);
+    setVersionUsuarios((v) => v + 1);
   };
 
-  const abrirModalModelo = (m?: (typeof modelosLista)[number]) => {
-    if (m) {
-      setEditModeloId(m.id);
-      setFormModeloNombre(m.nombre_modelo);
-      setFormModeloCap(m.capacidad_caja);
-      setFormModeloDesc(m.descripcion || '');
-    } else {
-      setEditModeloId(null);
-      setFormModeloNombre('');
-      setFormModeloCap(10);
-      setFormModeloDesc('');
+  const cambiarEstadoUsuario = async (u: Usuario) => {
+    if (!window.confirm(u.activo ? `¿Dar de baja a ${u.nombre_completo}? Ya no podrá iniciar sesión.` : `¿Reactivar a ${u.nombre_completo}?`)) return;
+    const res = await adminApi.cambiarEstadoUsuario(u.id);
+    if (!res.ok) {
+      avisar('err', res.error);
+      return;
     }
-    setModalModelo(true);
+    avisar('ok', `${u.nombre_completo}: ${u.activo ? 'dado de baja' : 'reactivado'}.`);
+    setVersionUsuarios((v) => v + 1);
   };
 
-  const guardarModeloModal = (e: React.FormEvent) => {
+  // ---------------------------------------------------------------- Catálogos (RF-32)
+  const [subTabCatalogo, setSubTabCatalogo] = useState<TipoCatalogo>('modelos');
+  const [filasCatalogo, setFilasCatalogo] = useState<ApiRow[]>([]);
+  const [versionCatalogo, setVersionCatalogo] = useState(0);
+  const [modalCatalogo, setModalCatalogo] = useState(false);
+  const [registroEditando, setRegistroEditando] = useState<ApiRow | null>(null);
+  const [formCatalogo, setFormCatalogo] = useState<Record<string, string | boolean>>({});
+
+  useEffect(() => {
+    let vigente = true;
+    adminApi.getCatalogo(subTabCatalogo).then((res) => {
+      if (vigente) setFilasCatalogo(res.ok ? res.data : []);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [subTabCatalogo, versionCatalogo]);
+
+  const abrirModalCatalogo = (fila?: ApiRow) => {
+    const valores: Record<string, string | boolean> = {};
+    for (const c of CAMPOS_CATALOGO[subTabCatalogo]) {
+      const v = fila?.[c.campo];
+      valores[c.campo] = c.tipo === 'si_no' ? Boolean(v) : v === null || v === undefined ? (c.opciones?.[0] ?? '') : String(v);
+    }
+    setRegistroEditando(fila ?? null);
+    setFormCatalogo(valores);
+    setModalCatalogo(true);
+  };
+
+  const payloadCatalogo = () => {
+    const payload: Record<string, unknown> = {};
+    for (const c of CAMPOS_CATALOGO[subTabCatalogo]) {
+      const v = formCatalogo[c.campo];
+      payload[c.campo] = c.tipo === 'numero' ? Number(v) : c.tipo === 'si_no' ? Boolean(v) : String(v ?? '');
+    }
+    return payload;
+  };
+
+  const tras = async (ok: boolean, error: string | undefined, texto: string) => {
+    if (!ok) {
+      avisar('err', error || 'No se pudo guardar el catálogo');
+      return false;
+    }
+    avisar('ok', texto);
+    setVersionCatalogo((v) => v + 1);
+    await recargarCatalogos();
+    return true;
+  };
+
+  const guardarCatalogoModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editModeloId !== null) {
-      setModelosLista((prev) =>
-        prev.map((m) =>
-          m.id === editModeloId
-            ? { ...m, nombre_modelo: formModeloNombre, capacidad_caja: formModeloCap, descripcion: formModeloDesc }
-            : m
-        )
-      );
-      setMensajeLocal(`Modelo ${formModeloNombre} actualizado.`);
-    } else {
-      setModelosLista((prev) => [
-        ...prev,
-        { id: prev.length + 10, nombre_modelo: formModeloNombre, capacidad_caja: formModeloCap, descripcion: formModeloDesc },
-      ]);
-      setMensajeLocal(`Modelo ${formModeloNombre} agregado al catálogo.`);
+    const res = registroEditando
+      ? await adminApi.actualizarCatalogo(subTabCatalogo, Number(registroEditando.id), payloadCatalogo())
+      : await adminApi.crearCatalogo(subTabCatalogo, payloadCatalogo());
+    if (await tras(res.ok, res.ok ? undefined : res.error, registroEditando ? 'Registro actualizado.' : 'Registro agregado al catálogo.')) {
+      setModalCatalogo(false);
     }
-    setModalModelo(false);
   };
 
-  const generarRespaldo = () => {
-    const ahora = new Date();
-    const fechaStr = `${ahora.toLocaleDateString('es-MX')} ${ahora.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`;
-    setRespaldos((prev) => [
-      { fecha: fechaStr, usuario: sesion.usuario.usuario_login || 'admin_ns', resultado: 'EXITOSO' },
-      ...prev,
-    ]);
-    setMensajeLocal(`Respaldo manual generado exitosamente (${fechaStr}).`);
+  const cambiarEstadoCatalogo = async (fila: ApiRow) => {
+    const activo = fila.activo !== false;
+    const res = await adminApi.actualizarCatalogo(subTabCatalogo, Number(fila.id), { activo: !activo });
+    await tras(res.ok, res.ok ? undefined : res.error, activo ? 'Registro desactivado (se conserva en el historial).' : 'Registro reactivado.');
+  };
+
+  // ---------------------------------------------------------------- Parámetros (RF-32)
+  const [parametros, setParametros] = useState<ApiRow[]>([]);
+  const [valoresParam, setValoresParam] = useState<Record<number, string>>({});
+  const [versionParam, setVersionParam] = useState(0);
+
+  useEffect(() => {
+    let vigente = true;
+    adminApi.getParametros().then((res) => {
+      if (vigente && res.ok) setParametros(res.data);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [versionParam]);
+
+  const guardarParametro = async (p: ApiRow) => {
+    const id = Number(p.id);
+    const valor = valoresParam[id] ?? String(p.valor);
+    const res = await adminApi.updateParametro(id, valor);
+    if (!res.ok) {
+      avisar('err', res.error);
+      return;
+    }
+    avisar('ok', `Parámetro ${String(p.clave)} actualizado.`);
+    setVersionParam((v) => v + 1);
   };
 
   const handleGuardarParametros = async (e: React.FormEvent) => {
     e.preventDefault();
     await setModoMantenimiento(modoMantenimiento, nuevoMensajeMantenimiento);
-    setMensajeLocal('Parámetros de planta actualizados con éxito.');
+    avisar('ok', 'Mensaje de mantenimiento actualizado.');
+    setVersionParam((v) => v + 1);
   };
 
   const toggleMantenimiento = async () => {
     const nuevoEstado = !modoMantenimiento;
     await setModoMantenimiento(nuevoEstado, nuevoMensajeMantenimiento);
-    setMensajeLocal(
-      nuevoEstado
-        ? 'AVISO DE MANTENIMIENTO ACTIVADO EN TODAS LAS TERMINALES'
-        : 'SISTEMA RESTAURADO A MODO PRODUCCIÓN'
-    );
+    avisar('ok', nuevoEstado ? 'AVISO DE MANTENIMIENTO ACTIVADO EN TODAS LAS TERMINALES' : 'SISTEMA RESTAURADO A MODO PRODUCCIÓN');
+    setVersionParam((v) => v + 1);
   };
+
+  // ---------------------------------------------------------------- Bitácora (RF-30): filtros y paginación en el servidor
+  const POR_PAGINA = 50;
+  const [filtrosBit, setFiltrosBit] = useState({ fecha_desde: '', fecha_hasta: '', modulo: '', texto: '' });
+  const [paginaBit, setPaginaBit] = useState(1);
+  const [bitacora, setBitacora] = useState<{ total: number; modulos: string[]; filas: ApiRow[] }>({ total: 0, modulos: [], filas: [] });
+  const claveBit = JSON.stringify(filtrosBit);
+
+  useEffect(() => {
+    if (pestaña !== 'bitacora') return;
+    let vigente = true;
+    adminApi.getBitacora({ ...JSON.parse(claveBit), pagina: paginaBit, por_pagina: POR_PAGINA }).then((res) => {
+      if (!vigente) return;
+      if (res.ok) setBitacora({ total: res.data.total, modulos: res.data.modulos, filas: res.data.filas });
+      else setMensaje({ tipo: 'err', texto: res.error });
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [pestaña, claveBit, paginaBit]);
+  const totalPaginasBit = Math.max(1, Math.ceil(bitacora.total / POR_PAGINA));
+  const cambiarFiltroBit = (campo: keyof typeof filtrosBit, valor: string) => {
+    setFiltrosBit((prev) => ({ ...prev, [campo]: valor }));
+    setPaginaBit(1);
+  };
+
+  // ---------------------------------------------------------------- Respaldos (DOC-07 / D6)
+  const [respaldos, setRespaldos] = useState<ApiRow[]>([]);
+  const [versionRespaldos, setVersionRespaldos] = useState(0);
+  const [generando, setGenerando] = useState(false);
+
+  useEffect(() => {
+    let vigente = true;
+    adminApi.getRespaldos().then((res) => {
+      if (vigente && res.ok) setRespaldos(res.data);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [versionRespaldos]);
+
+  const generarRespaldo = async () => {
+    setGenerando(true);
+    const res = await descargarArchivo('/respaldos', 'POST');
+    setGenerando(false);
+    setVersionRespaldos((v) => v + 1);
+    if (!res.ok) {
+      avisar('err', `El respaldo falló: ${res.error}`);
+      return;
+    }
+    const url = URL.createObjectURL(res.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `respaldo_trazabilidad_${new Date().toISOString().substring(0, 19).replace(/[-:T]/g, '')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    avisar('ok', 'Respaldo generado y descargado. Guarde el archivo en un lugar seguro.');
+  };
+  const ultimoExitoso = respaldos.find((r) => r.exitoso === true);
 
   return (
     <div className="station-container">
@@ -209,7 +331,7 @@ export default function ConfiguracionStation() {
         </div>
         <div className="station-header-right">
           <button
-            onClick={toggleMantenimiento}
+            onClick={() => void toggleMantenimiento()}
             className={`btn ${modoMantenimiento ? 'btn-danger' : 'btn-yellow'}`}
           >
             {modoMantenimiento ? 'DESACTIVAR MANTENIMIENTO' : 'ACTIVAR MODO MANTENIMIENTO'}
@@ -218,26 +340,26 @@ export default function ConfiguracionStation() {
       </div>
 
       <div className="station-body">
-        {mensajeLocal && (
+        {mensaje && (
           <div
             style={{
               padding: '0.75rem 1.25rem',
-              background: 'var(--ok-bg)',
-              color: 'var(--ok)',
-              border: '1px solid var(--ok-border)',
+              background: mensaje.tipo === 'ok' ? 'var(--ok-bg)' : 'var(--danger-bg)',
+              color: mensaje.tipo === 'ok' ? 'var(--ok)' : 'var(--danger)',
+              border: `1px solid ${mensaje.tipo === 'ok' ? 'var(--ok-border)' : 'var(--danger-border)'}`,
               fontFamily: 'var(--font-mono)',
               fontSize: '0.8rem',
               fontWeight: 700,
             }}
           >
-            [SYSTEM_OK] {mensajeLocal}
+            [{mensaje.tipo === 'ok' ? 'LISTO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
         {/* SUBNAVEGACIÓN DE PESTAÑAS (6 VISTAS DEL MÓDULO SISTEMAS EN PDF) */}
         <div style={{ display: 'flex', gap: '0.5rem', borderBottom: '2px solid var(--border-default)', paddingBottom: '0.5rem', flexWrap: 'wrap' }}>
           {[
-            { id: 'dashboard', label: '1. Dashboard / Monitoreo' },
+            { id: 'dashboard', label: '1. Monitoreo del sistema' },
             { id: 'usuarios', label: '2. Gestión de Usuarios (P-37)' },
             { id: 'catalogos', label: '3. Catálogos Maestros (P-38)' },
             { id: 'parametros', label: '4. Configuración Parámetros (P-39)' },
@@ -255,145 +377,76 @@ export default function ConfiguracionStation() {
           ))}
         </div>
 
-        {/* CONTENIDO PESTAÑA: DASHBOARD / MONITOREO (PÁG. 10 ABAJO) */}
+        {/* MONITOREO: datos reales del servidor (antes eran cifras de ejemplo) */}
         {pestaña === 'dashboard' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-            <div className="kpi-row">
-              <div className="kpi-card">
-                <span className="kpi-label">USUARIOS EN LÍNEA</span>
-                <span className="kpi-value">42</span>
-                <span className="kpi-delta" style={{ color: 'var(--ok)' }}>[Sesiones activas]</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">ESTADO DE SERVER</span>
-                <span className="kpi-value" style={{ color: 'var(--ok)' }}>OK</span>
-                <span className="kpi-delta">[PostgreSQL + API activos]</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">CLICKS X MINUTO</span>
-                <span className="kpi-value">845</span>
-                <span className="kpi-delta">[Tráfico operativo]</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">ERRORES (FALLAS)</span>
-                <span className="kpi-value" style={{ color: 'var(--danger)' }}>3</span>
-                <span className="kpi-delta" style={{ color: 'var(--danger)' }}>[Últimas 24h]</span>
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '1.5rem', alignItems: 'start' }}>
+            {!resumen ? (
               <div className="panel">
-                <div className="panel-header">
-                  <span className="panel-title">GRÁFICA 1 (LÍNEAS): USO DE LA BASE DE DATOS Y PROGRAMA (ÚLTIMAS 24H)</span>
-                  <span className="badge badge-accent">TRAFFIC_24H</span>
-                </div>
-                <div className="panel-body">
-                  <svg viewBox="0 0 600 180" style={{ width: '100%', height: '210px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
-                    <line x1="40" y1="150" x2="580" y2="150" stroke="rgba(255,255,255,0.2)" />
-                    <line x1="40" y1="20" x2="40" y2="150" stroke="rgba(255,255,255,0.2)" />
-                    <polyline
-                      fill="none"
-                      stroke="#fffa00"
-                      strokeWidth="3"
-                      points="40,130 110,115 180,90 250,105 320,60 390,45 460,72 530,52 580,40"
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#38bdf8"
-                      strokeWidth="2"
-                      strokeDasharray="5,4"
-                      points="40,140 110,128 180,110 250,118 320,95 390,82 460,95 530,78 580,68"
-                    />
-                    <text x="50" y="34" fill="#fafafa" fontSize="11">Amarillo: Consultas BD · Azul: Peticiones App</text>
-                  </svg>
+                <div className="panel-body" style={{ color: errorResumen ? 'var(--danger)' : 'var(--text-muted)' }}>
+                  {errorResumen ?? 'Consultando el estado del servidor…'}
                 </div>
               </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-                <div className="panel">
-                  <div className="panel-header">
-                    <span className="panel-title">GRÁFICA 2 (BARRAS): BIEN VS ERROR</span>
-                    <span className="badge badge-info">HEALTH</span>
+            ) : (
+              <>
+                <div className="kpi-row">
+                  <div className="kpi-card">
+                    <span className="kpi-label">SERVIDOR Y BASE DE DATOS</span>
+                    <span className="kpi-value" style={{ color: 'var(--ok)' }}>{resumen.base_datos}</span>
+                    <span className="kpi-delta">[Activo desde {formatoFecha(resumen.servidor_activo_desde)}]</span>
                   </div>
-                  <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', marginBottom: '0.2rem' }}>
-                        <span>Operaciones OK</span><strong>99.6%</strong>
-                      </div>
-                      <div style={{ height: '12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
-                        <div style={{ width: '99%', height: '100%', background: 'var(--ok)' }} />
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', marginBottom: '0.2rem' }}>
-                        <span>Fallas / Errores</span><strong>0.4%</strong>
-                      </div>
-                      <div style={{ height: '12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
-                        <div style={{ width: '8%', height: '100%', background: 'var(--danger)' }} />
-                      </div>
-                    </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">USUARIOS ACTIVOS</span>
+                    <span className="kpi-value">{resumen.usuarios_activos}</span>
+                    <span className="kpi-delta">[{resumen.usuarios_inactivos} dados de baja]</span>
                   </div>
-                </div>
-
-                <div className="panel">
-                  <div className="panel-header">
-                    <span className="panel-title">GRÁFICA 3 (PASTEL): GENTE POR ÁREA</span>
-                    <span className="badge badge-accent">ÁREAS</span>
+                  <div className="kpi-card">
+                    <span className="kpi-label">MOVIMIENTOS EN BITÁCORA HOY</span>
+                    <span className="kpi-value">{resumen.movimientos_bitacora_hoy}</span>
+                    <span className="kpi-delta">[{resumen.autorizaciones_pendientes} autorizaciones pendientes]</span>
                   </div>
-                  <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                    <div
-                      style={{
-                        width: '72px',
-                        height: '72px',
-                        borderRadius: '50%',
-                        background: 'conic-gradient(var(--accent) 0% 62%, var(--ok) 62% 88%, var(--info) 88% 100%)',
-                        border: '2px solid var(--border-default)',
-                        flexShrink: 0,
-                      }}
-                    />
-                    <div style={{ fontSize: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                      <div><span style={{ color: 'var(--accent)' }}>■</span> Producción: 62%</div>
-                      <div><span style={{ color: 'var(--ok)' }}>■</span> Calidad: 26%</div>
-                      <div><span style={{ color: 'var(--info)' }}>■</span> Almacén/Sistemas: 12%</div>
-                    </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">MODO MANTENIMIENTO</span>
+                    <span className="kpi-value" style={{ color: resumen.modo_mantenimiento ? 'var(--danger)' : 'var(--ok)' }}>
+                      {resumen.modo_mantenimiento ? 'ACTIVO' : 'APAGADO'}
+                    </span>
+                    <span className="kpi-delta">[{resumen.modo_mantenimiento ? resumen.mensaje_mantenimiento : 'Operación normal'}]</span>
                   </div>
                 </div>
-              </div>
-            </div>
+                <div className="panel">
+                  <div className="panel-header">
+                    <span className="panel-title">ÚLTIMO RESPALDO</span>
+                    <span className={`badge ${resumen.ultimo_respaldo?.exitoso ? 'badge-ok' : 'badge-danger'}`}>
+                      {resumen.ultimo_respaldo ? (resumen.ultimo_respaldo.exitoso ? 'EXITOSO' : 'FALLIDO') : 'SIN RESPALDOS'}
+                    </span>
+                  </div>
+                  <div className="panel-body" style={{ fontSize: '0.85rem' }}>
+                    {resumen.ultimo_respaldo
+                      ? `${formatoFecha(resumen.ultimo_respaldo.fecha_hora)} · ${resumen.ultimo_respaldo.usuario_login ?? ''} · ${resumen.ultimo_respaldo.archivo_respaldo ?? ''}`
+                      : 'Todavía no se ha generado ningún respaldo.'}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
 
-        {/* CONTENIDO PESTAÑA 1: LOS 9 ROLES Y USUARIOS (PÁG. 11 ARRIBA) */}
+        {/* USUARIOS (RF-32): datos reales de la BD */}
         {pestaña === 'usuarios' && (
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">CONTROL DE ACCESOS (USUARIOS DEL SISTEMA - P-37)</span>
-              <span className="badge badge-accent">SEGREGACIÓN_FUNCIONES</span>
+              <span className="badge badge-accent">{usuarios.length} USUARIOS</span>
             </div>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                padding: '0.75rem 1rem',
-                borderBottom: '1px solid var(--border-default)',
-                background: 'var(--bg-surface-elevated)',
-              }}
-            >
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', padding: '0.75rem 1rem', borderBottom: '1px solid var(--border-default)', background: 'var(--bg-surface-elevated)' }}>
               <input
                 type="text"
-                placeholder="Buscar nómina o nombre..."
+                placeholder="Buscar nómina, nombre o usuario..."
                 className="form-input"
                 style={{ maxWidth: '320px', height: '2.1rem', fontSize: '0.8rem' }}
                 value={busquedaUsuario}
                 onChange={(e) => setBusquedaUsuario(e.target.value)}
               />
-              <button
-                type="button"
-                onClick={() => abrirModalUsuario()}
-                className="btn btn-yellow"
-                style={{ height: '2.1rem', fontSize: '0.75rem' }}
-              >
+              <button type="button" onClick={() => abrirModalUsuario()} className="btn btn-yellow" style={{ height: '2.1rem', fontSize: '0.75rem' }}>
                 + NUEVO USUARIO
               </button>
             </div>
@@ -412,30 +465,93 @@ export default function ConfiguracionStation() {
                   </thead>
                   <tbody>
                     {usuariosFiltrados.map((u) => (
-                      <tr key={u.nomina}>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--carbon-900)' }}>
-                          {u.nomina}
-                        </td>
+                      <tr key={u.id}>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{u.nomina}</td>
                         <td style={{ fontWeight: 700 }}>{u.nombre_completo}</td>
                         <td style={{ fontFamily: 'var(--font-mono)' }}>{u.usuario_login}</td>
                         <td>
-                          <span className="badge badge-accent">
-                            [ROL {u.id_rol}] {NOMBRES_ROLES[u.id_rol]}
-                          </span>
+                          <span className="badge badge-accent">[ROL {u.id_rol}] {NOMBRES_ROLES[u.id_rol]}</span>
                         </td>
                         <td>
-                          <span className={`badge ${u.activo ? 'badge-ok' : 'badge-danger'}`}>
-                            {u.activo ? 'ACTIVO' : 'BAJA'}
-                          </span>
+                          <span className={`badge ${u.activo ? 'badge-ok' : 'badge-danger'}`}>{u.activo ? 'ACTIVO' : 'BAJA'}</span>
                         </td>
                         <td>
-                          <button
-                            type="button"
-                            onClick={() => abrirModalUsuario(u)}
-                            className="btn btn-outline"
-                            style={{ height: '1.8rem', padding: '0 0.65rem', fontSize: '0.68rem' }}
-                          >
-                            EDITAR
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <button type="button" onClick={() => abrirModalUsuario(u)} className="btn btn-outline" style={{ height: '1.8rem', padding: '0 0.65rem', fontSize: '0.68rem' }}>
+                              EDITAR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void cambiarEstadoUsuario(u)}
+                              className={`btn ${u.activo ? 'btn-danger' : 'btn-outline'}`}
+                              style={{ height: '1.8rem', padding: '0 0.65rem', fontSize: '0.68rem' }}
+                            >
+                              {u.activo ? 'DAR DE BAJA' : 'REACTIVAR'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* PARÁMETROS (RF-32): los de la BD; la capacidad por caja se edita en Catálogos > Modelos */}
+        {pestaña === 'parametros' && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.5rem' }}>
+            <div className="panel">
+              <div className="panel-header">
+                <span className="panel-title">CONFIGURACIÓN DE MODO MANTENIMIENTO (RNF-07, P-39)</span>
+                <span className={`badge ${modoMantenimiento ? 'badge-danger' : 'badge-ok'}`}>{modoMantenimiento ? 'EN MANTENIMIENTO' : 'OPERATIVO'}</span>
+              </div>
+              <div className="panel-body">
+                <form onSubmit={handleGuardarParametros} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                  <div className="form-group">
+                    <label className="form-label">MENSAJE VISIBLE EN ENCABEZADO</label>
+                    <input type="text" className="form-input" value={nuevoMensajeMantenimiento} onChange={(e) => setNuevoMensajeMantenimiento(e.target.value)} />
+                  </div>
+                  <button type="submit" className="btn btn-yellow">GUARDAR MENSAJE</button>
+                </form>
+                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '1rem' }}>
+                  Las piezas por caja de cada modelo y las reglas de empaque de cada cliente se configuran en <strong>Catálogos</strong>.
+                </p>
+              </div>
+            </div>
+
+            <div className="panel">
+              <div className="panel-header">
+                <span className="panel-title">PARÁMETROS DEL SISTEMA</span>
+                <span className="badge badge-accent">{parametros.length} PARÁMETROS</span>
+              </div>
+              <div className="panel-body" style={{ padding: 0 }}>
+                <table className="tech-table">
+                  <thead>
+                    <tr>
+                      <th>CLAVE</th>
+                      <th>DESCRIPCIÓN</th>
+                      <th>VALOR</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parametros.map((p) => (
+                      <tr key={String(p.id)}>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>{String(p.clave)}</td>
+                        <td style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{String(p.descripcion ?? '')}</td>
+                        <td>
+                          <input
+                            className="form-input"
+                            style={{ height: '1.9rem', fontSize: '0.8rem' }}
+                            value={valoresParam[Number(p.id)] ?? String(p.valor)}
+                            onChange={(e) => setValoresParam((prev) => ({ ...prev, [Number(p.id)]: e.target.value }))}
+                          />
+                        </td>
+                        <td>
+                          <button type="button" onClick={() => void guardarParametro(p)} className="btn btn-outline" style={{ height: '1.8rem', fontSize: '0.65rem' }}>
+                            GUARDAR
                           </button>
                         </td>
                       </tr>
@@ -447,135 +563,17 @@ export default function ConfiguracionStation() {
           </div>
         )}
 
-        {/* CONTENIDO PESTAÑA 2: PARÁMETROS Y REGLAS DE EMPAQUE (PÁG. 12 ARRIBA) */}
-        {pestaña === 'parametros' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-            <div className="panel">
-              <div className="panel-header">
-                <span className="panel-title">CONFIGURACIÓN DE REGLAS DE EMPAQUE</span>
-                <span className="badge badge-accent">PIEZAS_X_CAJA</span>
-              </div>
-              <div className="panel-body">
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-                  Aquí se define cuántas piezas van por caja según el modelo; el módulo de Empaque respeta estos valores.
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  {[
-                    { key: 'NS-MINI', label: 'MINI (básico)', desc: 'piezas x caja para el modelo básico compacto' },
-                    { key: 'NS-SPORT', label: 'SPORT (deportivo)', desc: 'piezas x caja para el modelo de forro reforzado' },
-                    { key: 'NS-PRO', label: 'PRO (potencia)', desc: 'piezas x caja para el modelo grande con luces' },
-                    { key: 'NS-MAX', label: 'MAX / STUDIO (profesional)', desc: 'modelo más grande, menor capacidad por caja' },
-                  ].map((item) => (
-                    <div
-                      key={item.key}
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: '220px 100px 1fr',
-                        gap: '1rem',
-                        alignItems: 'center',
-                        padding: '0.5rem 0.75rem',
-                        background: 'var(--bg-surface-elevated)',
-                        border: '1px solid var(--border-default)',
-                      }}
-                    >
-                      <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>{item.label}</strong>
-                      <input
-                        type="number"
-                        min={1}
-                        className="form-input"
-                        style={{ height: '2rem', textAlign: 'center', fontWeight: 700 }}
-                        value={reglasEmpaque[item.key]}
-                        onChange={(e) =>
-                          setReglasEmpaque((prev) => ({ ...prev, [item.key]: Number(e.target.value) || 1 }))
-                        }
-                      />
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{item.desc}</span>
-                    </div>
-                  ))}
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
-                  <button
-                    type="button"
-                    onClick={() => setMensajeLocal('Reglas de piezas por caja actualizadas correctamente.')}
-                    className="btn btn-yellow"
-                  >
-                    GUARDAR CAMBIOS
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
-              <div className="panel">
-                <div className="panel-header">
-                  <span className="panel-title">CONFIGURACIÓN DE MODO MANTENIMIENTO (RNF-07, P-39)</span>
-                  <span className={`badge ${modoMantenimiento ? 'badge-danger' : 'badge-ok'}`}>
-                    {modoMantenimiento ? 'EN MANTENIMIENTO' : 'OPERATIVO'}
-                  </span>
-                </div>
-                <div className="panel-body">
-                  <form onSubmit={handleGuardarParametros} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-                    <div style={{ background: modoMantenimiento ? 'var(--danger-bg)' : 'var(--bg-surface-elevated)', padding: '1rem', border: '1px solid var(--border-default)' }}>
-                      <div style={{ fontWeight: 700, marginBottom: '0.25rem', color: modoMantenimiento ? 'var(--danger)' : '#fff' }}>
-                        Estado Actual: {modoMantenimiento ? 'AVISO ACTIVO EN TODAS LAS PANTALLAS' : 'OPERACIÓN NORMAL'}
-                      </div>
-                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                        Al activar el aviso, se despliega una franja de advertencia en el encabezado general notificando a operadores e inspectores.
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <label className="form-label">MENSAJE VISIBLE EN ENCABEZADO</label>
-                      <input
-                        type="text"
-                        className="form-input"
-                        value={nuevoMensajeMantenimiento}
-                        onChange={(e) => setNuevoMensajeMantenimiento(e.target.value)}
-                      />
-                    </div>
-
-                    <button type="submit" className="btn btn-yellow">
-                      GUARDAR PARÁMETROS DEL SISTEMA
-                    </button>
-                  </form>
-                </div>
-              </div>
-
-              <div className="panel">
-                <div className="panel-header">
-                  <span className="panel-title">POLÍTICAS GENERALES DE CONSERVACIÓN (RNF-08)</span>
-                  <span className="badge badge-accent">RETENTION_RULES</span>
-                </div>
-                <div className="panel-body" style={{ fontSize: '0.85rem', lineHeight: 1.7, color: 'var(--text-main)' }}>
-                  <p>
-                    <strong>Conservación de Trazabilidad:</strong> Mínimo <strong>2 años</strong> de histórico para
-                    todas las unidades, pruebas funcionales y registros de inspección según RNF-08.
-                  </p>
-                  <p>
-                    <strong>Tiempo Meta de Cierre de Turno:</strong> Menor o igual a <strong>15 minutos</strong> al
-                    finalizar el turno operacional del Líder.
-                  </p>
-                  <p>
-                    <strong>Auditoría Inmutable:</strong> La tabla de bitácora no admite sentencias UPDATE ni DELETE
-                    para salvaguardar la evidencia en controversias de garantías con clientes.
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* CONTENIDO PESTAÑA 3: CATÁLOGOS MAESTROS (PÁG. 11 ABAJO) */}
+        {/* CATÁLOGOS (RF-32): alta, edición y desactivación con la API */}
         {pestaña === 'catalogos' && (
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">CATÁLOGOS GLOBALES (DATOS MAESTROS - P-38)</span>
-              <div style={{ display: 'flex', gap: '0.4rem' }}>
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                 {(
                   [
-                    { id: 'modelos', label: 'MODELOS (BOCINAS)' },
+                    { id: 'modelos', label: 'MODELOS (PIEZAS POR CAJA)' },
                     { id: 'colores', label: 'COLORES' },
-                    { id: 'clientes', label: 'CLIENTES' },
+                    { id: 'clientes', label: 'CLIENTES (REGLAS DE EMPAQUE)' },
                     { id: 'defectos', label: 'DEFECTOS' },
                   ] as const
                 ).map((sub) => (
@@ -589,238 +587,97 @@ export default function ConfiguracionStation() {
                     {sub.label}
                   </button>
                 ))}
+                <button type="button" onClick={() => abrirModalCatalogo()} className="btn btn-yellow" style={{ height: '1.9rem', fontSize: '0.68rem' }}>
+                  + AGREGAR
+                </button>
               </div>
             </div>
-
-            {subTabCatalogo === 'modelos' && (
-              <>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: '0.75rem',
-                    padding: '0.75rem 1rem',
-                    borderBottom: '1px solid var(--border-default)',
-                    background: 'var(--bg-surface-elevated)',
-                  }}
-                >
-                  <input
-                    type="text"
-                    placeholder="Buscar modelo..."
-                    className="form-input"
-                    style={{ maxWidth: '320px', height: '2.1rem', fontSize: '0.8rem' }}
-                    value={busquedaModelo}
-                    onChange={(e) => setBusquedaModelo(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => abrirModalModelo()}
-                    className="btn btn-yellow"
-                    style={{ height: '2.1rem', fontSize: '0.75rem' }}
-                  >
-                    + AGREGAR MODELO
-                  </button>
-                </div>
-                <div className="panel-body" style={{ padding: 0 }}>
-                  <table className="tech-table">
-                    <thead>
-                      <tr>
-                        <th>ID</th>
-                        <th>CÓDIGO / MODELO</th>
-                        <th>PIEZAS X CAJA</th>
-                        <th>DESCRIPCIÓN</th>
-                        <th>ACCIONES</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {modelosFiltrados.map((m) => (
-                        <tr key={m.id}>
-                          <td style={{ fontFamily: 'var(--font-mono)' }}>{m.id}</td>
-                          <td style={{ fontWeight: 700, color: 'var(--carbon-900)' }}>{m.nombre_modelo}</td>
-                          <td style={{ fontFamily: 'var(--font-mono)' }}>{m.capacidad_caja}</td>
-                          <td style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{m.descripcion}</td>
+            <div className="panel-body" style={{ padding: 0 }}>
+              <div className="table-container">
+                <table className="tech-table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      {CAMPOS_CATALOGO[subTabCatalogo].map((c) => (
+                        <th key={c.campo}>{c.etiqueta}</th>
+                      ))}
+                      <th>ESTADO</th>
+                      <th>ACCIONES</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filasCatalogo.map((fila) => {
+                      const activo = fila.activo !== false;
+                      return (
+                        <tr key={String(fila.id)} style={{ opacity: activo ? 1 : 0.55 }}>
+                          <td style={{ fontFamily: 'var(--font-mono)' }}>{String(fila.id)}</td>
+                          {CAMPOS_CATALOGO[subTabCatalogo].map((c) => (
+                            <td key={c.campo} style={{ fontSize: '0.78rem' }}>
+                              {c.tipo === 'si_no' ? (fila[c.campo] ? 'Sí' : 'No') : String(fila[c.campo] ?? '—')}
+                            </td>
+                          ))}
+                          <td>
+                            <span className={`badge ${activo ? 'badge-ok' : 'badge-danger'}`}>{activo ? 'ACTIVO' : 'INACTIVO'}</span>
+                          </td>
                           <td>
                             <div style={{ display: 'flex', gap: '0.4rem' }}>
-                              <button
-                                type="button"
-                                onClick={() => abrirModalModelo(m)}
-                                className="btn btn-outline"
-                                style={{ height: '1.8rem', padding: '0 0.6rem', fontSize: '0.65rem' }}
-                              >
+                              <button type="button" onClick={() => abrirModalCatalogo(fila)} className="btn btn-outline" style={{ height: '1.8rem', padding: '0 0.6rem', fontSize: '0.65rem' }}>
                                 EDITAR
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setModelosLista((prev) => prev.filter((x) => x.id !== m.id));
-                                  setMensajeLocal(`Modelo ${m.nombre_modelo} eliminado de la vista.`);
-                                }}
-                                className="btn btn-danger"
+                                onClick={() => void cambiarEstadoCatalogo(fila)}
+                                className={`btn ${activo ? 'btn-danger' : 'btn-outline'}`}
                                 style={{ height: '1.8rem', padding: '0 0.6rem', fontSize: '0.65rem' }}
                               >
-                                ELIMINAR
+                                {activo ? 'DESACTIVAR' : 'REACTIVAR'}
                               </button>
                             </div>
                           </td>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            )}
-
-            {subTabCatalogo === 'colores' && (
-              <div className="panel-body" style={{ padding: 0 }}>
-                <table className="tech-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>NOMBRE DEL COLOR</th>
-                      <th>ESTADO</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {CATALOGO_COLORES.map((col) => (
-                      <tr key={col.id}>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{col.id}</td>
-                        <td style={{ fontWeight: 700 }}>{col.nombre_color}</td>
-                        <td><span className="badge badge-ok">ACTIVO</span></td>
-                      </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-            )}
-
-            {subTabCatalogo === 'clientes' && (
-              <div className="panel-body" style={{ padding: 0 }}>
-                <table className="tech-table">
-                  <thead>
-                    <tr>
-                      <th>CLIENTE</th>
-                      <th>MEZCLA DE COLORES</th>
-                      <th>REQUISITO DE ETIQUETA</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {CATALOGO_CLIENTES.map((c) => (
-                      <tr key={c.id}>
-                        <td style={{ fontWeight: 700 }}>{c.nombre_cliente}</td>
-                        <td>
-                          {c.permite_mezcla_colores ? (
-                            <span className="badge badge-ok">PERMITE MEZCLA</span>
-                          ) : (
-                            <span className="badge badge-danger">MONOCROMÁTICA</span>
-                          )}
-                        </td>
-                        <td>
-                          {c.requiere_etiqueta ? (
-                            <span className="badge badge-warn">REQUIERE QR / ETIQUETA</span>
-                          ) : (
-                            <span className="badge badge-dark">ESTÁNDAR</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {subTabCatalogo === 'defectos' && (
-              <div className="panel-body" style={{ padding: 0 }}>
-                <table className="tech-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>CATEGORÍA</th>
-                      <th>DESCRIPCIÓN DEL DEFECTO</th>
-                      <th>SEVERIDAD TÉCNICA</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {CATALOGO_DEFECTOS_OFICIALES.map((d) => (
-                      <tr key={d.id}>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{d.id}</td>
-                        <td>
-                          <span className="badge badge-info">{d.categoria}</span>
-                        </td>
-                        <td style={{ fontWeight: 600 }}>{d.descripcion}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              d.severidad === 'Crítico'
-                                ? 'badge-danger'
-                                : d.severidad === 'Mayor'
-                                ? 'badge-warn'
-                                : 'badge-dark'
-                            }`}
-                          >
-                            {d.severidad}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            </div>
           </div>
         )}
 
-        {/* CONTENIDO PESTAÑA 4: BITÁCORA (PÁG. 12 ABAJO) */}
+        {/* BITÁCORA (RF-30 / DOC-06): solo lectura, filtros y paginación en el servidor */}
         {pestaña === 'bitacora' && (
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">HISTORIAL DE MOVIMIENTOS (BITÁCORA - RN-12, BD-15)</span>
-              <span className="badge badge-accent">{bitacoraFiltrada.length} EVENTOS</span>
+              <span className="badge badge-accent">{bitacora.total} EVENTOS</span>
             </div>
-            <div
-              style={{
-                display: 'flex',
-                gap: '0.75rem',
-                padding: '0.75rem 1rem',
-                borderBottom: '1px solid var(--border-default)',
-                background: 'var(--bg-surface-elevated)',
-                flexWrap: 'wrap',
-              }}
-            >
-              <input
-                type="date"
-                className="form-input"
-                style={{ width: '170px', height: '2rem', fontSize: '0.8rem' }}
-                value={filtroBitFecha}
-                onChange={(e) => setFiltroBitFecha(e.target.value)}
-              />
-              <select
-                className="form-select"
-                style={{ width: '200px', height: '2rem', fontSize: '0.8rem' }}
-                value={filtroBitUsuario}
-                onChange={(e) => setFiltroBitUsuario(e.target.value)}
-              >
-                <option value="">-- usuario --</option>
-                {Array.from(new Set(bitacora.map((b) => b.usuario_nombre))).map((u) => (
-                  <option key={u} value={u}>{u}</option>
-                ))}
-              </select>
-              <select
-                className="form-select"
-                style={{ width: '200px', height: '2rem', fontSize: '0.8rem' }}
-                value={filtroBitModulo}
-                onChange={(e) => setFiltroBitModulo(e.target.value)}
-              >
-                <option value="">-- módulo --</option>
-                {Array.from(new Set(bitacora.map((b) => b.modulo))).map((m) => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
-              </select>
+            <div style={{ display: 'flex', gap: '0.75rem', padding: '0.75rem 1rem', borderBottom: '1px solid var(--border-default)', background: 'var(--bg-surface-elevated)', flexWrap: 'wrap', alignItems: 'end' }}>
+              <label className="form-label">
+                DESDE
+                <input type="date" className="form-input" style={{ height: '2rem' }} value={filtrosBit.fecha_desde} onChange={(e) => cambiarFiltroBit('fecha_desde', e.target.value)} />
+              </label>
+              <label className="form-label">
+                HASTA
+                <input type="date" className="form-input" style={{ height: '2rem' }} value={filtrosBit.fecha_hasta} onChange={(e) => cambiarFiltroBit('fecha_hasta', e.target.value)} />
+              </label>
+              <label className="form-label">
+                MÓDULO
+                <select className="form-select" style={{ height: '2rem' }} value={filtrosBit.modulo} onChange={(e) => cambiarFiltroBit('modulo', e.target.value)}>
+                  <option value="">Todos</option>
+                  {bitacora.modulos.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-label">
+                BUSCAR
+                <input type="text" className="form-input" style={{ height: '2rem' }} placeholder="acción o motivo" value={filtrosBit.texto} onChange={(e) => cambiarFiltroBit('texto', e.target.value)} />
+              </label>
               <button
                 type="button"
                 onClick={() => {
-                  setFiltroBitFecha('');
-                  setFiltroBitUsuario('');
-                  setFiltroBitModulo('');
+                  setFiltrosBit({ fecha_desde: '', fecha_hasta: '', modulo: '', texto: '' });
+                  setPaginaBit(1);
                 }}
                 className="btn btn-outline"
                 style={{ height: '2rem', fontSize: '0.72rem' }}
@@ -836,57 +693,62 @@ export default function ConfiguracionStation() {
                       <th>FECHA Y HORA</th>
                       <th>USUARIO</th>
                       <th>MÓDULO</th>
-                      <th>ACCIÓN REGISTRADA</th>
-                      <th>DETALLE</th>
+                      <th>ACCIÓN</th>
+                      <th>ANTES</th>
+                      <th>DESPUÉS</th>
+                      <th>MOTIVO</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {bitacoraFiltrada.map((b) => (
-                      <tr key={b.id}>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{b.fecha}</td>
-                        <td style={{ fontWeight: 600 }}>{b.usuario_nombre}</td>
+                    {bitacora.filas.map((b) => {
+                      const cambio = formatearCambio(b.valor_anterior, b.valor_nuevo);
+                      return (
+                      <tr key={String(b.id)}>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{formatoFecha(b.fecha_hora)}</td>
+                        <td style={{ fontWeight: 600 }}>{String(b.nombre_completo ?? '')}</td>
                         <td>
-                          <span className="badge badge-dark">{b.modulo}</span>
+                          <span className="badge badge-dark">{String(b.modulo)}</span>
                         </td>
-                        <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--carbon-900)' }}>{b.accion}</td>
-                        <td style={{ color: 'var(--text-muted)' }}>{b.motivo || '--'}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{String(b.accion)}</td>
+                        {/* RF-30: antes y después legibles (la BD los guarda como JSON) */}
+                        <td style={{ fontSize: '0.72rem', maxWidth: '240px' }}>{cambio.antes}</td>
+                        <td style={{ fontSize: '0.72rem', maxWidth: '240px' }}>{cambio.despues}</td>
+                        <td style={{ color: 'var(--text-muted)' }}>{String(b.motivo ?? '--')}</td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-              <div
-                style={{
-                  textAlign: 'center',
-                  padding: '0.6rem',
-                  fontSize: '0.75rem',
-                  fontFamily: 'var(--font-mono)',
-                  color: 'var(--text-muted)',
-                  borderTop: '1px solid var(--border-default)',
-                  background: 'var(--bg-surface-elevated)',
-                }}
-              >
-                nadie puede borrar esto ni modificarlo - es de solo lectura
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.6rem 1rem', fontSize: '0.75rem', fontFamily: 'var(--font-mono)', borderTop: '1px solid var(--border-default)', background: 'var(--bg-surface-elevated)' }}>
+                <span>Solo lectura: la base de datos rechaza cualquier cambio o borrado</span>
+                <span style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                  <button type="button" disabled={paginaBit <= 1} onClick={() => setPaginaBit((n) => n - 1)} className="btn btn-outline" style={{ height: '1.8rem' }}>
+                    ANTERIOR
+                  </button>
+                  Página {paginaBit} de {totalPaginasBit}
+                  <button type="button" disabled={paginaBit >= totalPaginasBit} onClick={() => setPaginaBit((n) => n + 1)} className="btn btn-outline" style={{ height: '1.8rem' }}>
+                    SIGUIENTE
+                  </button>
+                </span>
               </div>
             </div>
           </div>
         )}
 
-        {/* CONTENIDO PESTAÑA 6: RESPALDOS MANUAL (PÁG. 10 ARRIBA) */}
+        {/* RESPALDOS (DOC-07 / D6): archivo descargable y registro real en respaldos_log */}
         {pestaña === 'respaldos' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.5rem' }}>
               <div className="panel">
                 <div className="panel-header">
                   <span className="panel-title">ÚLTIMO RESPALDO EXITOSO</span>
-                  <span className="badge badge-ok">BACKUP_OK</span>
+                  <span className="badge badge-ok">RESPALDO CORRECTO</span>
                 </div>
                 <div className="panel-body" style={{ textAlign: 'center', padding: '1.5rem' }}>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 800, fontFamily: 'var(--font-mono)' }}>
-                    {respaldos.find((r) => r.resultado === 'EXITOSO')?.fecha || '--'}
-                  </div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 800, fontFamily: 'var(--font-mono)' }}>{ultimoExitoso ? formatoFecha(ultimoExitoso.fecha_hora) : '--'}</div>
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>
-                    hecho por: {respaldos.find((r) => r.resultado === 'EXITOSO')?.usuario || 'admin_ns'}
+                    hecho por: {ultimoExitoso ? String(ultimoExitoso.usuario_login ?? ultimoExitoso.nombre_completo) : '--'}
                   </div>
                 </div>
               </div>
@@ -894,14 +756,14 @@ export default function ConfiguracionStation() {
               <div className="panel">
                 <div className="panel-header">
                   <span className="panel-title">GENERAR NUEVO RESPALDO</span>
-                  <span className="badge badge-accent">MANUAL_BACKUP</span>
+                  <span className="badge badge-accent">RESPALDO MANUAL</span>
                 </div>
                 <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.75rem', padding: '1.5rem' }}>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                    Se guarda toda la información actual del sistema
+                  <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', textAlign: 'center' }}>
+                    Se descarga un archivo con las tablas de trazabilidad (órdenes, producción, calidad, empaque, embarques, cierres y bitácora). El servidor no guarda copia.
                   </span>
-                  <button type="button" onClick={generarRespaldo} className="btn btn-yellow">
-                    GENERAR RESPALDO
+                  <button type="button" disabled={generando} onClick={() => void generarRespaldo()} className="btn btn-yellow">
+                    {generando ? 'GENERANDO…' : 'GENERAR Y DESCARGAR RESPALDO'}
                   </button>
                 </div>
               </div>
@@ -918,18 +780,18 @@ export default function ConfiguracionStation() {
                     <tr>
                       <th>FECHA Y HORA</th>
                       <th>USUARIO</th>
+                      <th>ARCHIVO</th>
                       <th>RESULTADO</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {respaldos.map((r, idx) => (
-                      <tr key={idx}>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{r.fecha}</td>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{r.usuario}</td>
+                    {respaldos.map((r) => (
+                      <tr key={String(r.id)}>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{formatoFecha(r.fecha_hora)}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{String(r.usuario_login ?? r.nombre_completo ?? '')}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>{String(r.archivo_respaldo ?? '—')}</td>
                         <td>
-                          <span className={`badge ${r.resultado === 'EXITOSO' ? 'badge-ok' : 'badge-danger'}`}>
-                            {r.resultado}
-                          </span>
+                          <span className={`badge ${r.exitoso ? 'badge-ok' : 'badge-danger'}`}>{r.exitoso ? 'EXITOSO' : 'FALLIDO'}</span>
                         </td>
                       </tr>
                     ))}
@@ -947,7 +809,7 @@ export default function ConfiguracionStation() {
           <div className="modal-content">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <span className="station-title" style={{ fontSize: '1.1rem' }}>
-                {editUsuarioNomina ? `EDITAR USUARIO · ${editUsuarioNomina}` : 'NUEVO USUARIO'}
+                {usuarioEditando ? `EDITAR USUARIO · ${usuarioEditando.nomina}` : 'NUEVO USUARIO'}
               </span>
               <button onClick={() => setModalUsuario(false)} className="btn btn-outline" style={{ height: '2rem' }}>
                 CERRAR
@@ -978,11 +840,16 @@ export default function ConfiguracionStation() {
                   </select>
                 </div>
                 <div className="form-group">
-                  <label className="form-label">ESTADO</label>
-                  <select className="form-select" value={formActivo ? 'ACTIVO' : 'BAJA'} onChange={(e) => setFormActivo(e.target.value === 'ACTIVO')}>
-                    <option value="ACTIVO">ACTIVO</option>
-                    <option value="BAJA">BAJA</option>
-                  </select>
+                  <label className="form-label">{usuarioEditando ? 'NUEVA CONTRASEÑA (OPCIONAL)' : 'CONTRASEÑA (MÍNIMO 8)'}</label>
+                  <input
+                    type="password"
+                    required={!usuarioEditando}
+                    minLength={8}
+                    autoComplete="new-password"
+                    className="form-input"
+                    value={formContrasena}
+                    onChange={(e) => setFormContrasena(e.target.value)}
+                  />
                 </div>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
@@ -994,35 +861,55 @@ export default function ConfiguracionStation() {
         </div>
       )}
 
-      {/* MODAL MODELO */}
-      {modalModelo && (
+      {/* MODAL CATÁLOGO */}
+      {modalCatalogo && (
         <div className="modal-overlay">
           <div className="modal-content">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <span className="station-title" style={{ fontSize: '1.1rem' }}>
-                {editModeloId !== null ? 'EDITAR MODELO' : 'AGREGAR MODELO'}
+                {registroEditando ? 'EDITAR' : 'AGREGAR'} · {subTabCatalogo.toUpperCase()}
               </span>
-              <button onClick={() => setModalModelo(false)} className="btn btn-outline" style={{ height: '2rem' }}>
+              <button onClick={() => setModalCatalogo(false)} className="btn btn-outline" style={{ height: '2rem' }}>
                 CERRAR
               </button>
             </div>
-            <form onSubmit={guardarModeloModal} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-                <div className="form-group">
-                  <label className="form-label">CÓDIGO / NOMBRE MODELO</label>
-                  <input type="text" required className="form-input" value={formModeloNombre} onChange={(e) => setFormModeloNombre(e.target.value)} />
+            <form onSubmit={guardarCatalogoModal} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {CAMPOS_CATALOGO[subTabCatalogo].map((c) => (
+                <div key={c.campo} className="form-group">
+                  <label className="form-label">{c.etiqueta}</label>
+                  {c.tipo === 'si_no' ? (
+                    <select
+                      className="form-select"
+                      value={formCatalogo[c.campo] ? 'si' : 'no'}
+                      onChange={(e) => setFormCatalogo((prev) => ({ ...prev, [c.campo]: e.target.value === 'si' }))}
+                    >
+                      <option value="si">Sí</option>
+                      <option value="no">No</option>
+                    </select>
+                  ) : c.tipo === 'opciones' ? (
+                    <select
+                      className="form-select"
+                      value={String(formCatalogo[c.campo] ?? '')}
+                      onChange={(e) => setFormCatalogo((prev) => ({ ...prev, [c.campo]: e.target.value }))}
+                    >
+                      {c.opciones?.map((o) => (
+                        <option key={o} value={o}>{o}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type={c.tipo === 'numero' ? 'number' : 'text'}
+                      min={c.tipo === 'numero' ? 1 : undefined}
+                      required={c.campo !== 'descripcion' && c.campo !== 'requisitos_empaque' && c.campo !== 'tipo_cliente'}
+                      className="form-input"
+                      value={String(formCatalogo[c.campo] ?? '')}
+                      onChange={(e) => setFormCatalogo((prev) => ({ ...prev, [c.campo]: e.target.value }))}
+                    />
+                  )}
                 </div>
-                <div className="form-group">
-                  <label className="form-label">PIEZAS X CAJA</label>
-                  <input type="number" min={1} required className="form-input" value={formModeloCap} onChange={(e) => setFormModeloCap(Number(e.target.value))} />
-                </div>
-              </div>
-              <div className="form-group">
-                <label className="form-label">DESCRIPCIÓN</label>
-                <input type="text" required className="form-input" value={formModeloDesc} onChange={(e) => setFormModeloDesc(e.target.value)} />
-              </div>
+              ))}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
-                <button type="button" onClick={() => setModalModelo(false)} className="btn btn-outline">CANCELAR</button>
+                <button type="button" onClick={() => setModalCatalogo(false)} className="btn btn-outline">CANCELAR</button>
                 <button type="submit" className="btn btn-yellow">GUARDAR</button>
               </div>
             </form>

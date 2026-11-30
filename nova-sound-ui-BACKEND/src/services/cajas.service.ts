@@ -104,6 +104,15 @@ export class CajasService {
       }
     }
 
+    // RF-17 / INC-B: la unidad debe venir de una orden del mismo cliente que la caja
+    if (unidad.id_cliente_orden !== undefined && unidad.id_cliente_orden !== null && Number(unidad.id_cliente_orden) !== Number(caja.id_cliente)) {
+      const err = new Error(
+        `Violación de Empaque (RF-17): La unidad ${serialLimpio} es del cliente "${unidad.nombre_cliente ?? unidad.id_cliente_orden}" y la caja ${caja.codigo_caja} es de otro cliente.`
+      );
+      (err as any).statusCode = 409;
+      throw err;
+    }
+
     const detalle = await this.repo.empacarUnidad(caja.id, unidad.id, data.id_usuario);
     return {
       ok: true,
@@ -142,6 +151,20 @@ export class CajasService {
     if (!motivo || motivo.trim().length < 5) {
       const err = new Error('Se requiere especificar un motivo formal para retirar una unidad de la caja.');
       (err as any).statusCode = 400;
+      throw err;
+    }
+    // RN-09 / RF-19: solo se retira de una caja reabierta por una solicitud aprobada por el Supervisor
+    const caja = await this.repo.getById(idCaja);
+    if (!caja) {
+      const err = new Error(`La caja con ID ${idCaja} no existe.`);
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (caja.estado !== 'Abierta' || !(await this.repo.tieneReaperturaAutorizada(idCaja))) {
+      const err = new Error(
+        `La caja ${caja.codigo_caja} requiere reapertura autorizada por el Supervisor de almacén antes de retirar unidades.`
+      );
+      (err as any).statusCode = 409;
       throw err;
     }
     return this.repo.retirarUnidad(idCaja, idUnidad, idUsuario, motivo);

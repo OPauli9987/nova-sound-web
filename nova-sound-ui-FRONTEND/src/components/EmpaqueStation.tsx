@@ -20,6 +20,9 @@ export default function EmpaqueStation() {
     tienePermiso,
   } = usePlanta();
   const puedeEmpacar = tienePermiso('EMPAQUE_OPERAR');
+  const puedeSolicitarReapertura = tienePermiso('EMPAQUE_SOLICITAR_REAPERTURA');
+  // RN-09: retirar unidades es del Supervisor de almacén, con la caja reabierta por autorización
+  const puedeRetirar = tienePermiso('EMPAQUE_AUTORIZAR_REAPERTURA');
 
   const [subvista, setSubvista] = useState<'empacar' | 'consultar' | 'bitacora'>('empacar');
   const [filtroCaja, setFiltroCaja] = useState<string>('');
@@ -192,7 +195,7 @@ export default function EmpaqueStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -233,7 +236,7 @@ export default function EmpaqueStation() {
             <div className="panel">
               <div className="panel-header">
                 <span className="panel-title">CONSULTAR CAJAS · FILTROS</span>
-                <span className="badge badge-accent">SEARCH</span>
+                <span className="badge badge-accent">BÚSQUEDA</span>
               </div>
               <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div className="form-group">
@@ -363,6 +366,7 @@ export default function EmpaqueStation() {
                   <button
                     type="button"
                     className="btn btn-carbon"
+                    disabled={!puedeSolicitarReapertura}
                     onClick={() => setModalReapertura(true)}
                   >
                     SOLICITAR REAPERTURA
@@ -476,7 +480,7 @@ export default function EmpaqueStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">CREAR CAJA (FOLIO AUTOGENERADO)</span>
-            <span className="badge badge-accent">NEW_BOX</span>
+            <span className="badge badge-accent">CAJA NUEVA</span>
           </div>
           <div className="panel-body">
             <form onSubmit={handleCrearCaja} style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '0.75rem', alignItems: 'end' }}>
@@ -512,6 +516,11 @@ export default function EmpaqueStation() {
                 <label className="form-label">ESTADO</label>
                 <input type="text" readOnly value={cajaActual?.estado || 'Abierta'} className="form-input" />
               </div>
+              {/* RN-08: reglas extra del cliente elegido */}
+              <ReglasCliente idCliente={nuevoClienteId} titulo="Reglas del cliente para la caja nueva" />
+              {cajaActual && cajaActual.id_cliente !== nuevoClienteId && (
+                <ReglasCliente idCliente={cajaActual.id_cliente} titulo={`Reglas del cliente de la caja abierta (${cajaActual.codigo_caja})`} />
+              )}
               <div style={{ gridColumn: 'span 5', display: 'flex', justifyContent: 'space-between', gap: '0.75rem', marginTop: '0.25rem' }}>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button type="submit" disabled={!puedeEmpacar} className="btn btn-yellow">
@@ -601,7 +610,7 @@ export default function EmpaqueStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">ESCANEO DE PIEZA A EMPACAR (RN-01, RN-05, RN-06)</span>
-              <span className="badge badge-accent">BARCODE_SCAN</span>
+              <span className="badge badge-accent">LECTURA DE CÓDIGO</span>
             </div>
             <div className="panel-body">
               {cajaActual?.estado === 'Cerrada' ? (
@@ -612,7 +621,7 @@ export default function EmpaqueStation() {
                   <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' }}>
                     No se admiten nuevas unidades en esta caja a menos que el Supervisor de Almacén autorice su reapertura formal.
                   </p>
-                  <button onClick={() => setModalReapertura(true)} className="btn btn-carbon">
+                  <button onClick={() => setModalReapertura(true)} disabled={!puedeSolicitarReapertura} className="btn btn-carbon">
                     SOLICITAR REAPERTURA DE CAJA
                   </button>
                 </div>
@@ -667,7 +676,7 @@ export default function EmpaqueStation() {
                     </button>
                     <button
                       type="button"
-                      disabled={!puedeEmpacar}
+                      disabled={!puedeSolicitarReapertura}
                       onClick={() => setModalReapertura(true)}
                       className="btn btn-outline"
                     >
@@ -725,10 +734,10 @@ export default function EmpaqueStation() {
                         </div>
                       </div>
 
-                      {cajaActual?.estado === 'Abierta' && (
+                      {cajaActual?.estado === 'Abierta' && puedeRetirar && (
                         <button
                           type="button"
-                          disabled={!puedeEmpacar}
+                          disabled={!puedeRetirar}
                           onClick={() => {
                             setSerieRetirar(det.numero_serie);
                             setModalRetiro(true);
@@ -882,6 +891,33 @@ export default function EmpaqueStation() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// RN-08: mezcla de colores, etiqueta y requisitos de empaque del cliente (catálogo vivo desde la API)
+function ReglasCliente({ idCliente, titulo }: { idCliente: number; titulo: string }) {
+  const cliente = CATALOGO_CLIENTES.find((c) => c.id === idCliente);
+  if (!cliente) return null;
+  return (
+    <div
+      style={{
+        gridColumn: 'span 5',
+        fontSize: '0.78rem',
+        padding: '0.6rem 0.8rem',
+        border: '1px solid var(--warn)',
+        background: 'var(--bg-surface-elevated)',
+      }}
+    >
+      <strong>{titulo}:</strong> {cliente.nombre_cliente} ·{' '}
+      {cliente.permite_mezcla_colores ? 'permite mezclar colores' : 'un solo color por caja'} ·{' '}
+      {cliente.requiere_etiqueta ? 'requiere etiqueta especial' : 'etiqueta estándar'}
+      {cliente.requisitos_empaque ? (
+        <>
+          {' '}
+          · <strong>Requisitos:</strong> {cliente.requisitos_empaque}
+        </>
+      ) : null}
     </div>
   );
 }

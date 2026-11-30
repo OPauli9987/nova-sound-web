@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { usePlanta, CATALOGO_DEFECTOS_OFICIALES } from '../context/PlantaContext';
+import { pruebasApi } from '../services/apiClient';
 
 export default function PruebasStation() {
   const {
@@ -15,12 +16,21 @@ export default function PruebasStation() {
   } = usePlanta();
   const puedeOperar = tienePermiso('PRUEBA_EVALUAR');
 
-  const [ordenId, setOrdenId] = useState<number>(ordenes[0]?.id || 1);
-  const [encendido, setEncendido] = useState<boolean>(true);
-  const [audio, setAudio] = useState<boolean>(true);
-  const [carga, setCarga] = useState<boolean>(true);
-  const [bluetooth, setBluetooth] = useState<boolean>(true);
-  const [defectoFallaId, setDefectoFallaId] = useState<number>(5);
+  // F-02: solo órdenes de la línea de la sesión que admiten producción
+  const ordenesLinea = ordenes.filter(
+    (o) => o.id_linea_asignada === sesion.linea.id && o.estado !== 'Cancelada' && o.estado !== 'Completada'
+  );
+  const [ordenId, setOrdenId] = useState<number>(ordenesLinea[0]?.id || 0);
+  // CASO-02: 0 = pieza nueva; si no, id de la prueba reprobada que se repite
+  const [repruebaDe, setRepruebaDe] = useState<number>(0);
+  const [pendientesReprueba, setPendientesReprueba] = useState<Array<{ id: number; fecha_hora: string; defecto: string | null }>>([]);
+  const [versionPendientes, setVersionPendientes] = useState<number>(0);
+  // RF-09: los checks arrancan sin marcar; el operador marca lo que realmente pasó
+  const [encendido, setEncendido] = useState<boolean>(false);
+  const [audio, setAudio] = useState<boolean>(false);
+  const [carga, setCarga] = useState<boolean>(false);
+  const [bluetooth, setBluetooth] = useState<boolean>(false);
+  const [defectoFallaId, setDefectoFallaId] = useState<number>(0); // 0 = sin elegir
   const [busquedaSerie, setBusquedaSerie] = useState<string>(unidades[0]?.numero_serie || '');
   const [resultadoSerie, setResultadoSerie] = useState<ReturnType<typeof buscarTrazabilidad> | null>(null);
   const [resultadoReciente, setResultadoReciente] = useState<{
@@ -29,10 +39,30 @@ export default function PruebasStation() {
     mensaje: string;
   } | null>(null);
 
-  const ordenActiva = ordenes.find((o) => o.id === ordenId) || ordenes[0];
+  const ordenActiva = ordenesLinea.find((o) => o.id === ordenId) || ordenesLinea[0];
+  const idOrdenActiva = ordenActiva?.id;
+
+  useEffect(() => {
+    if (!idOrdenActiva) return;
+    let vigente = true;
+    pruebasApi.pendientes(idOrdenActiva).then((res) => {
+      if (vigente) setPendientesReprueba(res.ok ? res.data : []);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [idOrdenActiva, versionPendientes]);
   const todosChecksOk = encendido && audio && carga && bluetooth;
 
-  const ejecutarEvaluacion = async (aprobarForzado: boolean) => {
+  const reiniciarChecks = () => {
+    setEncendido(false);
+    setAudio(false);
+    setCarga(false);
+    setBluetooth(false);
+    setDefectoFallaId(0);
+  };
+
+  const ejecutarEvaluacion = async (aprobar: boolean) => {
     if (!puedeOperar) {
       setResultadoReciente({
         aprobada: false,
@@ -47,25 +77,31 @@ export default function PruebasStation() {
       });
       return;
     }
-    if (!aprobarForzado && todosChecksOk) {
-      setAudio(false);
+    // RF-09 / F-04: se aprueba solo con los 4 checks; se rechaza con al menos uno en falla y un defecto del catálogo
+    if (aprobar && !todosChecksOk) {
+      setResultadoReciente({ aprobada: false, mensaje: 'Para aprobar, los 4 checks deben estar marcados como OK.' });
+      return;
     }
-    const checks = aprobarForzado
-      ? { encendido: true, audio: true, carga: true, bluetooth: true }
-      : { encendido, audio: todosChecksOk ? false : audio, carga, bluetooth };
-
-    if (aprobarForzado && !todosChecksOk) {
-      setEncendido(true);
-      setAudio(true);
-      setCarga(true);
-      setBluetooth(true);
+    if (!aprobar && todosChecksOk) {
+      setResultadoReciente({ aprobada: false, mensaje: 'Para rechazar, desmarque el check que falló.' });
+      return;
+    }
+    if (!aprobar && !defectoFallaId) {
+      setResultadoReciente({ aprobada: false, mensaje: 'Seleccione el defecto del catálogo antes de rechazar la unidad.' });
+      return;
     }
 
     const res = await evaluarPruebaFuncional(
       ordenActiva.id,
-      checks,
-      aprobarForzado ? undefined : defectoFallaId
+      { encendido, audio, carga, bluetooth },
+      aprobar ? undefined : defectoFallaId,
+      repruebaDe || undefined
     );
+    if (res.ok) {
+      reiniciarChecks();
+      setRepruebaDe(0);
+      setVersionPendientes((v) => v + 1);
+    }
 
     if (res.ok) {
       if (res.serieGenerada) {
@@ -209,7 +245,7 @@ export default function PruebasStation() {
             </span>
           </div>
           <div className="kpi-card">
-            <span className="kpi-label">TASA DE FIRST PASS YIELD</span>
+            <span className="kpi-label">TASA DE APROBACIÓN A LA PRIMERA</span>
             <span className="kpi-value">
               {pruebasFuncionales.length > 0
                 ? `${Math.round((pruebasAprobadas / pruebasFuncionales.length) * 100)}%`
@@ -227,16 +263,36 @@ export default function PruebasStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">BANCO DE MEDICIÓN FUNCIONAL (F-04, P-41)</span>
-              <span className="badge badge-accent">TEST_FIXTURE_01</span>
+              <span className="badge badge-accent">BANCO DE PRUEBA 01</span>
             </div>
             <div className="panel-body">
               <form onSubmit={handleEvaluar} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
                 <div className="form-group">
                   <label className="form-label">ORDEN DE PRODUCCIÓN EN EVALUACIÓN</label>
-                  <select className="form-select" value={ordenActiva?.id || ordenId} onChange={(e) => setOrdenId(Number(e.target.value))}>
-                    {ordenes.map((ord) => (
+                  <select
+                    className="form-select"
+                    value={ordenActiva?.id || ordenId}
+                    onChange={(e) => {
+                      setOrdenId(Number(e.target.value));
+                      setRepruebaDe(0);
+                    }}
+                  >
+                    {ordenesLinea.length === 0 && <option value={0}>Sin órdenes asignadas a esta línea</option>}
+                    {ordenesLinea.map((ord) => (
                       <option key={ord.id} value={ord.id}>
                         {ord.folio} - {ord.modelo_nombre} ({ord.color_nombre}) [{ord.cliente_nombre}]
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label">PIEZA A PROBAR (CASO-02)</label>
+                  <select className="form-select" value={repruebaDe} onChange={(e) => setRepruebaDe(Number(e.target.value))}>
+                    <option value={0}>Pieza nueva (primera prueba)</option>
+                    {pendientesReprueba.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Re-prueba de la prueba #{p.id} — {p.defecto || 'sin defecto'} ({String(p.fecha_hora).replace('T', ' ').substring(0, 16)})
                       </option>
                     ))}
                   </select>
@@ -313,7 +369,7 @@ export default function PruebasStation() {
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
                   <button
                     type="button"
-                    disabled={!puedeOperar}
+                    disabled={!puedeOperar || !todosChecksOk}
                     onClick={() => ejecutarEvaluacion(true)}
                     className="btn btn-yellow"
                     style={{ height: '3.2rem', fontSize: '0.9rem' }}
@@ -322,7 +378,7 @@ export default function PruebasStation() {
                   </button>
                   <button
                     type="button"
-                    disabled={!puedeOperar}
+                    disabled={!puedeOperar || todosChecksOk || !defectoFallaId}
                     onClick={() => ejecutarEvaluacion(false)}
                     className="btn btn-danger"
                     style={{ height: '3.2rem', fontSize: '0.9rem' }}
@@ -339,7 +395,7 @@ export default function PruebasStation() {
             <div className="panel">
               <div className="panel-header">
                 <span className="panel-title">SELECCIONAR DEFECTO</span>
-                <span className="badge badge-warn">DEFECT_CATALOG</span>
+                <span className="badge badge-warn">CATÁLOGO DE DEFECTOS</span>
               </div>
               <div className="panel-body">
                 <div className="form-group">
@@ -349,6 +405,7 @@ export default function PruebasStation() {
                     value={defectoFallaId}
                     onChange={(e) => setDefectoFallaId(Number(e.target.value))}
                   >
+                    <option value={0}>Seleccione el defecto…</option>
                     {CATALOGO_DEFECTOS_OFICIALES.filter((d) => d.categoria === 'Funcional').map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.descripcion} ({d.severidad})
@@ -362,7 +419,7 @@ export default function PruebasStation() {
             <div className="panel">
               <div className="panel-header">
                 <span className="panel-title">REGLAS DE OPERACIÓN (RN-04)</span>
-                <span className="badge badge-accent">SPECIFICATION</span>
+                <span className="badge badge-accent">ESPECIFICACIÓN</span>
               </div>
               <div className="panel-body" style={{ fontSize: '0.8rem', lineHeight: 1.6, color: 'var(--text-main)' }}>
                 <p style={{ marginBottom: '0.75rem' }}>
@@ -386,7 +443,7 @@ export default function PruebasStation() {
             <div className="panel">
               <div className="panel-header">
                 <span className="panel-title">SIMULADOR DE RESPUESTA DE HARDWARE</span>
-                <span className="badge badge-dark">FIXTURE_CMD</span>
+                <span className="badge badge-dark">SIMULADOR</span>
               </div>
               <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <button
@@ -445,7 +502,7 @@ export default function PruebasStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">BÚSQUEDA DE UNIDAD POR NÚMERO DE SERIE</span>
-            <span className="badge badge-accent">SERIAL_LOOKUP</span>
+            <span className="badge badge-accent">BÚSQUEDA DE SERIE</span>
           </div>
           <div className="panel-body">
             <form onSubmit={handleBuscarSerie} style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '1rem' }}>
@@ -503,7 +560,7 @@ export default function PruebasStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">REGISTRO DE EVALUACIONES FUNCIONALES RECIENTES</span>
-            <span className="badge badge-accent">HISTORICAL_LOG</span>
+            <span className="badge badge-accent">HISTÓRICO</span>
           </div>
           <div className="panel-body" style={{ padding: 0 }}>
             <div className="table-container">
@@ -512,7 +569,7 @@ export default function PruebasStation() {
                   <tr>
                     <th>HORA</th>
                     <th>ORDEN</th>
-                    <th>CHECKS (PWR/AUD/CHG/BT)</th>
+                    <th>VALIDACIONES (ENC · AUD · CARGA · BT)</th>
                     <th>DICTAMEN</th>
                     <th>NÚMERO DE SERIE EMITIDO</th>
                     <th>DEFECTO REGISTRADO</th>

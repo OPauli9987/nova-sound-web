@@ -18,13 +18,15 @@ import Turnos from './Areas/Turnos';
 import Reportes from './Areas/Reportes';
 import Configuracion from './Areas/Configuracion';
 
-const PERMISO_ESCRITURA_ESTACION: Record<string, string> = {
-  ordenes: 'ORDENES_GESTIONAR',
-  ensamble: 'ENSAMBLE_REGISTRAR',
-  pruebas: 'PRUEBA_EVALUAR',
-  calidad: 'CALIDAD_DICTAMINAR',
-  empaque: 'EMPAQUE_OPERAR',
-  embarques: 'EMBARQUE_OPERAR',
+// Permisos que permiten escribir en cada estación; sin ninguno, la estación se muestra en solo lectura
+const PERMISO_ESCRITURA_ESTACION: Record<string, string[]> = {
+  ordenes: ['ORDENES_GESTIONAR'],
+  ensamble: ['ENSAMBLE_REGISTRAR'],
+  pruebas: ['PRUEBA_EVALUAR'],
+  calidad: ['CALIDAD_DICTAMINAR'],
+  empaque: ['EMPAQUE_OPERAR'],
+  embarques: ['EMBARQUE_OPERAR'],
+  turnos: ['TURNO_CERRAR', 'TURNO_AUTORIZAR_CORRECCION', 'EMPAQUE_AUTORIZAR_REAPERTURA'],
 };
 
 export default function Main() {
@@ -69,7 +71,7 @@ export default function Main() {
       code: '01',
       label: 'Órdenes',
       iconName: 'assignment',
-      roles: [RolesEnum.LIDER_LINEA, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.GERENTE_PLANTA, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.LIDER_LINEA, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.GERENTE_PLANTA],
       badge: ordenesActivas,
       component: <Ordenes />,
     },
@@ -78,7 +80,7 @@ export default function Main() {
       code: '02',
       label: 'Ensamble',
       iconName: 'precision_manufacturing',
-      roles: [RolesEnum.OPERADOR, RolesEnum.LIDER_LINEA, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.OPERADOR, RolesEnum.LIDER_LINEA],
       component: <Ensamble />,
     },
     {
@@ -86,7 +88,7 @@ export default function Main() {
       code: '03',
       label: 'Pruebas',
       iconName: 'graphic_eq',
-      roles: [RolesEnum.OPERADOR, RolesEnum.LIDER_LINEA, RolesEnum.INSPECTOR_CALIDAD, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.OPERADOR, RolesEnum.LIDER_LINEA],
       component: <Pruebas />,
     },
     {
@@ -94,7 +96,7 @@ export default function Main() {
       code: '04',
       label: 'Calidad',
       iconName: 'fact_check',
-      roles: [RolesEnum.INSPECTOR_CALIDAD, RolesEnum.GERENTE_PLANTA, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.INSPECTOR_CALIDAD, RolesEnum.GERENTE_PLANTA],
       badge: calidadEnEspera,
       badgeAlert: calidadEnEspera > 0,
       component: <Calidad />,
@@ -104,7 +106,7 @@ export default function Main() {
       code: '05',
       label: 'Empaque',
       iconName: 'inventory_2',
-      roles: [RolesEnum.ALMACEN_EMPAQUE, RolesEnum.SUPERVISOR_ALMACEN, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.ALMACEN_EMPAQUE, RolesEnum.SUPERVISOR_ALMACEN],
       badge: sueltasParaEmpaque,
       component: <Empaque />,
     },
@@ -113,7 +115,7 @@ export default function Main() {
       code: '06',
       label: 'Embarques',
       iconName: 'local_shipping',
-      roles: [RolesEnum.ALMACEN_EMPAQUE, RolesEnum.SUPERVISOR_ALMACEN, RolesEnum.GERENTE_PLANTA, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.ALMACEN_EMPAQUE, RolesEnum.SUPERVISOR_ALMACEN, RolesEnum.GERENTE_PLANTA],
       badge: cajasListasEmbarque,
       component: <Embarques />,
     },
@@ -130,7 +132,7 @@ export default function Main() {
       code: '07',
       label: 'Cierre de Turno',
       iconName: 'schedule',
-      roles: [RolesEnum.LIDER_LINEA, RolesEnum.SUPERVISOR_ALMACEN, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.GERENTE_PLANTA, RolesEnum.ADMINISTRADOR],
+      roles: [RolesEnum.LIDER_LINEA, RolesEnum.SUPERVISOR_ALMACEN, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.GERENTE_PLANTA],
       badge: autorizacionesPendientes,
       badgeAlert: autorizacionesPendientes > 0,
       component: <Turnos />,
@@ -140,7 +142,15 @@ export default function Main() {
       code: '08',
       label: 'Reportes & Pareto',
       iconName: 'analytics',
-      roles: [RolesEnum.LIDER_LINEA, RolesEnum.SUBGERENTE_PRODUCCION, RolesEnum.GERENTE_PRODUCCION, RolesEnum.GERENTE_PLANTA, RolesEnum.ADMINISTRADOR],
+      roles: [
+        RolesEnum.LIDER_LINEA,
+        RolesEnum.INSPECTOR_CALIDAD,
+        RolesEnum.SUPERVISOR_ALMACEN,
+        RolesEnum.SUBGERENTE_PRODUCCION,
+        RolesEnum.GERENTE_PRODUCCION,
+        RolesEnum.GERENTE_PLANTA,
+        RolesEnum.ADMINISTRADOR,
+      ],
       component: <Reportes />,
     },
     {
@@ -155,12 +165,8 @@ export default function Main() {
 
   const [openTabIds, setOpenTabIds] = useState<string[]>(['ordenes']);
 
-  // Si el usuario es Administrador (rol 9), tiene acceso total a todas las estaciones (en modo solo lectura si no es puesto operativo).
-  // De lo contrario se filtran por su rol.
-  const itemsPermitidos =
-    sesion.usuario.id_rol === RolesEnum.ADMINISTRADOR
-      ? menuItems
-      : menuItems.filter((item) => (item.roles as readonly number[]).includes(sesion.usuario.id_rol));
+  // ROL-01..09 / D2: cada rol ve solo sus pestañas; el Administrador no opera la planta (Sistema y consultas)
+  const itemsPermitidos = menuItems.filter((item) => (item.roles as readonly number[]).includes(sesion.usuario.id_rol));
 
   const vistaActivaItem = itemsPermitidos.find((i) => i.id === vistaActual) || itemsPermitidos[0];
   const vistaEfectiva = vistaActivaItem?.id || vistaActual;
@@ -184,8 +190,8 @@ export default function Main() {
     }
   };
 
-  const permisoRequerido = PERMISO_ESCRITURA_ESTACION[vistaEfectiva];
-  const esSoloLectura = Boolean(permisoRequerido && !tienePermiso(permisoRequerido));
+  const permisosEscritura = PERMISO_ESCRITURA_ESTACION[vistaEfectiva];
+  const esSoloLectura = Boolean(permisosEscritura && !permisosEscritura.some((p) => tienePermiso(p)));
   const nombreRolActual =
     NOMBRES_ROLES[sesion.usuario.id_rol] || sesion.usuario.nombre_rol || `Rol ${sesion.usuario.id_rol}`;
 
@@ -203,7 +209,7 @@ export default function Main() {
         setVistaActual={setVistaActual}
         onCloseTab={handleCloseTab}
         onCambiarRol={cambiarUsuarioSimulado}
-        onCerrarSesion={cerrarSesion}
+        onCerrarSesion={() => cerrarSesion()}
       />
 
       {/* Contenedor principal: Sidebar de módulos (hover/expandible) + Estación activa */}

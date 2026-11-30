@@ -1,6 +1,8 @@
-import React, { useState, useRef } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { usePlanta, CATALOGO_CLIENTES, CATALOGO_MODELOS, CATALOGO_COLORES, CATALOGO_LINEAS } from '../context/PlantaContext';
 import type { Orden } from '../types/database';
+import ObjetivosPanel from './common/ObjetivosPanel';
+import { ordenesHistorialApi } from '../services/apiClient';
 
 function generarSiguienteFolio(lista: Orden[]): string {
   let maxNum = 100;
@@ -17,7 +19,7 @@ function generarSiguienteFolio(lista: Orden[]): string {
 }
 
 export default function OrdenesStation() {
-  const { ordenes, crearOrden, actualizarOrden, importarOrdenesCsv, asignarLineaOrden, tienePermiso } = usePlanta();
+  const { ordenes, crearOrden, actualizarOrden, cancelarOrden, importarOrdenesCsv, asignarLineaOrden, tienePermiso } = usePlanta();
   const puedeGestionar = tienePermiso('ORDENES_GESTIONAR');
 
   const [folio, setFolio] = useState(() => generarSiguienteFolio(ordenes));
@@ -32,7 +34,6 @@ export default function OrdenesStation() {
   const [lineaFormId, setLineaFormId] = useState<number>(CATALOGO_LINEAS[0].id);
   const [prioridad, setPrioridad] = useState<'Normal' | 'Alta' | 'Urgente'>('Normal');
   const [observacionesForm, setObservacionesForm] = useState('');
-  const [ordenesCanceladasLocal, setOrdenesCanceladasLocal] = useState<number[]>([]);
   const [busqueda, setBusqueda] = useState('');
   const [filtroEstado, setFiltroEstado] = useState('Todos');
   const [ordenSeleccionadaId, setOrdenSeleccionadaId] = useState<number | null>(ordenes[0]?.id ?? null);
@@ -40,9 +41,11 @@ export default function OrdenesStation() {
   const [modalImportar, setModalImportar] = useState(false);
   const folioInputRef = useRef<HTMLInputElement>(null);
   const [textoCsv, setTextoCsv] = useState(
-    'folio,modelo,color,cliente,cantidad,compromiso\nORD-2026-201,NS-PRO,Negro,SoundCorp Retail,120,2026-11-25\nORD-2026-202,NS-SPORT,Azul,MegaAudio Distribución,80,2026-11-28\nORD-2026-203,NS-MINI,Blanco,TechBeat Stores,200,2026-11-30'
+    'folio,modelo,color,cliente,cantidad,compromiso\nORD-2027-201,NS-PRO,Negro,SoundCorp Retail,120,2027-01-25\nORD-2027-202,NS-SPORT,Azul,MegaAudio Distribución,80,2027-01-28\nORD-2027-203,NS-MINI,Blanco,TechBeat Stores,200,2027-01-30'
   );
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
+  // RF-01: filas de la última importación que no entraron
+  const [reporteImportacion, setReporteImportacion] = useState<Array<{ fila: number; folio: string | null; motivo: string }>>([]);
 
   const folioMostrado = folioManual || ordenEditandoId !== null ? folio : generarSiguienteFolio(ordenes);
   const cantidadSegura = Math.max(0, Math.min(10000, Number(cantidad) || 0));
@@ -55,7 +58,7 @@ export default function OrdenesStation() {
       ord.folio.toLowerCase().includes(q) ||
       (ord.modelo_nombre || '').toLowerCase().includes(q) ||
       (ord.cliente_nombre || '').toLowerCase().includes(q);
-    const estadoVisible = ordenesCanceladasLocal.includes(ord.id) ? 'Cancelada' : ord.estado;
+    const estadoVisible = ord.estado;
     const coincideEstado = filtroEstado === 'Todos' || estadoVisible === filtroEstado;
     return coincideTexto && coincideEstado;
   });
@@ -63,15 +66,13 @@ export default function OrdenesStation() {
 
   const enProceso = ordenes.filter(
     (o) =>
-      !ordenesCanceladasLocal.includes(o.id) &&
       (o.estado === 'En Proceso' || o.estado === 'En Producción' || o.estado === 'Asignada')
   ).length;
   const terminadas = ordenes.filter(
-    (o) => !ordenesCanceladasLocal.includes(o.id) && (o.estado === 'Completada' || o.estado === 'Terminada')
+    (o) => (o.estado === 'Completada' || o.estado === 'Terminada')
   ).length;
   const pendientes = ordenes.filter(
     (o) =>
-      !ordenesCanceladasLocal.includes(o.id) &&
       o.estado !== 'En Proceso' &&
       o.estado !== 'En Producción' &&
       o.estado !== 'Asignada' &&
@@ -110,12 +111,17 @@ export default function OrdenesStation() {
     setMensaje({ tipo: 'ok', texto: `Orden ${ordenSeleccionada.folio} cargada en el panel para edición` });
   };
 
-  const handleCancelarOrden = () => {
+  // RN-12: la cancelación se guarda en la BD con motivo
+  const handleCancelarOrden = async () => {
     if (!ordenSeleccionada || !puedeGestionar) return;
-    setOrdenesCanceladasLocal((prev) =>
-      prev.includes(ordenSeleccionada.id) ? prev : [...prev, ordenSeleccionada.id]
+    const motivo = window.prompt(`Motivo para cancelar la orden ${ordenSeleccionada.folio} (mínimo 5 caracteres):`);
+    if (motivo === null) return;
+    const res = await cancelarOrden(ordenSeleccionada.id, motivo);
+    setMensaje(
+      res.ok
+        ? { tipo: 'ok', texto: `Orden ${ordenSeleccionada.folio} cancelada` }
+        : { tipo: 'err', texto: res.error || 'No se pudo cancelar la orden' }
     );
-    setMensaje({ tipo: 'err', texto: `Orden ${ordenSeleccionada.folio} marcada como Cancelada en vista operativa` });
   };
 
   const handleCrear = async (e: React.FormEvent) => {
@@ -131,7 +137,11 @@ export default function OrdenesStation() {
     const folioFinal = folioMostrado.trim() || generarSiguienteFolio(ordenes);
 
     if (ordenEditandoId !== null) {
+      // RN-12: toda edición lleva motivo
+      const motivo = window.prompt('Motivo del cambio de la orden (mínimo 5 caracteres):');
+      if (motivo === null) return;
       const res = await actualizarOrden(ordenEditandoId, {
+        motivo,
         folio: folioFinal,
         id_cliente: idCliente,
         id_modelo: idModelo,
@@ -161,9 +171,14 @@ export default function OrdenesStation() {
   const handleImportar = async () => {
     if (!puedeGestionar) return;
     const res = await importarOrdenesCsv(textoCsv);
+    setReporteImportacion(res.rechazadas);
     if (res.ok) {
-      setMensaje({ tipo: 'ok', texto: `Importación exitosa: ${res.importadas} órdenes cargadas` });
-      setModalImportar(false);
+      const noEntraron = res.rechazadas.length;
+      setMensaje({
+        tipo: noEntraron > 0 ? 'err' : 'ok',
+        texto: `Se importaron ${res.importadas} órdenes${noEntraron > 0 ? `; ${noEntraron} fila(s) no entraron (ver reporte)` : ''}`,
+      });
+      if (noEntraron === 0) setModalImportar(false);
     } else {
       setMensaje({ tipo: 'err', texto: res.error || 'Error en importación' });
     }
@@ -201,7 +216,7 @@ export default function OrdenesStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -326,7 +341,7 @@ export default function OrdenesStation() {
                             </td>
                             <td>
                               {(() => {
-                                const estadoVisible = ordenesCanceladasLocal.includes(ord.id) ? 'Cancelada' : ord.estado;
+                                const estadoVisible = ord.estado;
                                 return (
                                   <span
                                     className={`badge ${
@@ -353,7 +368,16 @@ export default function OrdenesStation() {
                                     key={linea.id}
                                     disabled={!puedeGestionar}
                                     onClick={async () => {
-                                      const res = await asignarLineaOrden(ord.id, linea.id);
+                                      // RF-02: reasignar a otra línea exige motivo
+                                      let motivo: string | undefined;
+                                      if (ord.id_linea_asignada && ord.id_linea_asignada !== linea.id) {
+                                        const respuesta = window.prompt(
+                                          `La orden ${ord.folio} ya está en la línea ${ord.id_linea_asignada}. Motivo para reasignarla a ${linea.nombre_linea} (mínimo 5 caracteres):`
+                                        );
+                                        if (respuesta === null) return;
+                                        motivo = respuesta.trim();
+                                      }
+                                      const res = await asignarLineaOrden(ord.id, linea.id, motivo);
                                       if (!res.ok) {
                                         setMensaje({ tipo: 'err', texto: res.error || 'Error al asignar línea' });
                                       } else {
@@ -421,7 +445,7 @@ export default function OrdenesStation() {
                   <button
                     type="button"
                     disabled={!ordenSeleccionada || !puedeGestionar}
-                    onClick={handleCancelarOrden}
+                    onClick={() => void handleCancelarOrden()}
                     className="btn btn-danger"
                     style={{ height: '1.9rem', padding: '0 0.75rem', fontSize: '0.7rem' }}
                   >
@@ -621,6 +645,8 @@ export default function OrdenesStation() {
             </div>
           </div>
         </div>
+        {/* RF-05: objetivos por turno, línea y modelo */}
+        <ObjetivosPanel puedeEditar={puedeGestionar} />
       </div>
 
       {/* MODAL DETALLE DE ORDEN (SOLO LECTURA) */}
@@ -640,9 +666,49 @@ export default function OrdenesStation() {
               <div><strong>Estado:</strong> {ordenSeleccionada.estado}</div>
               <div><strong>Modelo:</strong> {ordenSeleccionada.modelo_nombre}</div>
               <div><strong>Color:</strong> {ordenSeleccionada.color_nombre}</div>
-              <div><strong>Avance:</strong> {ordenSeleccionada.piezas_ensambladas || 0} / {ordenSeleccionada.cantidad} pzas</div>
+              <div><strong>Pedido:</strong> {ordenSeleccionada.folio_pedido || 'Sin pedido'}</div>
               <div><strong>Línea:</strong> {ordenSeleccionada.linea_nombre ? `Línea ${ordenSeleccionada.linea_nombre}` : 'Sin asignar'}</div>
               <div><strong>Fecha compromiso:</strong> {ordenSeleccionada.fecha_compromiso || '--'}</div>
+            </div>
+            {/* RF-03: avance por etapa y faltantes */}
+            <table className="tech-table" style={{ marginTop: '1rem' }}>
+              <thead>
+                <tr>
+                  <th>CANTIDAD</th>
+                  <th>ENSAMBLADAS</th>
+                  <th>PROBADAS</th>
+                  <th>LIBERADAS</th>
+                  <th>EMPACADAS</th>
+                  <th>EMBARCADAS</th>
+                  <th>SCRAP</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style={{ fontWeight: 800 }}>{ordenSeleccionada.cantidad}</td>
+                  <td>{ordenSeleccionada.piezas_ensambladas ?? 0}</td>
+                  <td>{ordenSeleccionada.piezas_probadas ?? 0}</td>
+                  <td style={{ color: 'var(--ok)' }}>{ordenSeleccionada.piezas_aprobadas ?? 0}</td>
+                  <td>{ordenSeleccionada.piezas_empacadas ?? 0}</td>
+                  <td>{ordenSeleccionada.piezas_embarcadas ?? 0}</td>
+                  <td>{ordenSeleccionada.piezas_scrap ?? 0}</td>
+                </tr>
+              </tbody>
+            </table>
+            {/* DOC-02: línea de tiempo de la orden */}
+            <LineaTiempoOrden idOrden={ordenSeleccionada.id} />
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', fontSize: '0.85rem', marginTop: '0.75rem' }}>
+              <div>
+                <strong>Faltante de la orden:</strong> {ordenSeleccionada.faltante_orden ?? 0} pzas liberadas
+              </div>
+              <div>
+                <strong>Faltante del pedido:</strong>{' '}
+                {ordenSeleccionada.faltante_pedido === null || ordenSeleccionada.faltante_pedido === undefined
+                  ? 'Sin detalle de pedido'
+                  : `${ordenSeleccionada.faltante_pedido} de ${ordenSeleccionada.cantidad_solicitada_pedido} pzas${
+                      (ordenSeleccionada.ordenes_en_pedido ?? 1) > 1 ? ` (compartido por ${ordenSeleccionada.ordenes_en_pedido} órdenes)` : ''
+                    }`}
+              </div>
             </div>
           </div>
         </div>
@@ -670,6 +736,19 @@ export default function OrdenesStation() {
               onChange={(e) => setTextoCsv(e.target.value)}
               style={{ width: '100%', marginBottom: '1rem' }}
             />
+            {reporteImportacion.length > 0 && (
+              <div style={{ marginBottom: '1rem', fontSize: '0.75rem', color: 'var(--danger)' }}>
+                <strong>Filas que no entraron:</strong>
+                <ul style={{ margin: '0.25rem 0 0 1rem' }}>
+                  {reporteImportacion.map((r) => (
+                    <li key={`${r.fila}-${r.folio}`}>
+                      Fila {r.fila}
+                      {r.folio ? ` (${r.folio})` : ''}: {r.motivo}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
               <button onClick={() => setModalImportar(false)} className="btn btn-outline">
                 CANCELAR
@@ -681,6 +760,35 @@ export default function OrdenesStation() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// DOC-02: eventos de la orden (registro, asignación, ediciones, cancelación) con usuario y fecha
+function LineaTiempoOrden({ idOrden }: { idOrden: number }) {
+  const [eventos, setEventos] = useState<Array<{ id: number; fecha_hora: string; accion: string; estado_anterior: string | null; estado_nuevo: string | null; comentario: string | null; usuario_nombre: string }>>([]);
+  useEffect(() => {
+    let vigente = true;
+    ordenesHistorialApi.get(idOrden).then((res) => {
+      if (vigente) setEventos(res.ok ? res.data : []);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [idOrden]);
+  return (
+    <div style={{ marginTop: '1rem' }}>
+      <strong style={{ fontSize: '0.8rem' }}>LÍNEA DE TIEMPO</strong>
+      <ul style={{ margin: '0.4rem 0 0 1rem', fontSize: '0.78rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+        {eventos.length === 0 && <li style={{ color: 'var(--text-muted)' }}>Sin eventos registrados</li>}
+        {eventos.map((e) => (
+          <li key={e.id}>
+            <span style={{ fontFamily: 'var(--font-mono)' }}>{String(e.fecha_hora).replace('T', ' ').substring(0, 16)}</span> · <strong>{e.accion}</strong>
+            {e.estado_anterior || e.estado_nuevo ? ` (${e.estado_anterior ?? '—'} → ${e.estado_nuevo ?? '—'})` : ''} · {e.usuario_nombre}
+            {e.comentario ? ` — ${e.comentario}` : ''}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

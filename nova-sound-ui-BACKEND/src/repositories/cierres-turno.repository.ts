@@ -18,8 +18,9 @@ export class CierresTurnoRepository {
     const piezasEnsambladas = Number(resEns.rows[0]?.total || 0);
 
     // 2. Total probadas
+    // CASO-02: "probadas" = unidades distintas (primeras pruebas); las re-pruebas no se vuelven a contar
     const resProb = await pool.query(
-      `SELECT COUNT(*) as total FROM prueba_funcional WHERE DATE(fecha_hora) = $1 AND id_turno = $2 AND id_linea = $3${ordenFilterPf};`,
+      `SELECT COUNT(*) as total FROM prueba_funcional WHERE DATE(fecha_hora) = $1 AND id_turno = $2 AND id_linea = $3 AND id_prueba_origen IS NULL${ordenFilterPf};`,
       baseParams
     );
     const piezasProbadas = Number(resProb.rows[0]?.total || 0);
@@ -67,7 +68,7 @@ export class CierresTurnoRepository {
               m.nombre_modelo,
               col.nombre_color,
               COALESCE((SELECT SUM(e.cantidad) FROM ensamble e WHERE e.id_orden = o.id AND e.fecha_produccion = $1 AND e.id_turno = $2 AND e.id_linea = $3), 0) as piezas_ensambladas,
-              (SELECT COUNT(*) FROM prueba_funcional pf WHERE pf.id_orden = o.id AND DATE(pf.fecha_hora) = $1 AND pf.id_turno = $2 AND pf.id_linea = $3) as piezas_probadas,
+              (SELECT COUNT(*) FROM prueba_funcional pf WHERE pf.id_orden = o.id AND DATE(pf.fecha_hora) = $1 AND pf.id_turno = $2 AND pf.id_linea = $3 AND pf.id_prueba_origen IS NULL) as piezas_probadas,
               (SELECT COUNT(*) FROM unidades u WHERE u.id_orden = o.id AND DATE(u.fecha_creacion) = $1 AND u.id_turno = $2 AND u.id_linea = $3 AND u.id_estado_calidad = 1) as piezas_liberadas,
               (SELECT COUNT(*) FROM unidades u WHERE u.id_orden = o.id AND DATE(u.fecha_creacion) = $1 AND u.id_turno = $2 AND u.id_linea = $3 AND u.id_caja IS NOT NULL) as piezas_empacadas,
               (SELECT COUNT(DISTINCT u.id) FROM unidades u JOIN detalle_caja dc ON u.id = dc.id_unidad AND dc.activo = TRUE JOIN embarque_caja ec ON dc.id_caja = ec.id_caja AND ec.fecha_retiro IS NULL JOIN embarque emb ON ec.id_embarque = emb.id WHERE u.id_orden = o.id AND DATE(u.fecha_creacion) = $1 AND u.id_turno = $2 AND u.id_linea = $3 AND emb.estado = 'Despachado') as piezas_embarcadas,
@@ -80,6 +81,28 @@ export class CierresTurnoRepository {
       [fecha, idTurno, idLinea]
     );
 
+    // INC-A: dónde quedó cada pieza que no avanzó a la siguiente etapa
+    const filtroU = `DATE(u.fecha_creacion) = $1 AND u.id_turno = $2 AND u.id_linea = $3${ordenFilterEmb}`;
+    const resCausas = await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM prueba_funcional pf
+           WHERE DATE(pf.fecha_hora) = $1 AND pf.id_turno = $2 AND pf.id_linea = $3${idOrden ? ' AND pf.id_orden = $4' : ''}
+             AND pf.estado_prueba = 'Reprobada'
+             AND NOT EXISTS (SELECT 1 FROM prueba_funcional r WHERE r.id_prueba_origen = pf.id))::int AS reprobadas_pendientes,
+         (SELECT COUNT(*) FROM unidades u WHERE ${filtroU} AND u.id_estado_calidad = 2)::int AS retrabajo,
+         (SELECT COUNT(*) FROM unidades u WHERE ${filtroU} AND u.id_estado_calidad = 3)::int AS retencion,
+         (SELECT COUNT(*) FROM unidades u WHERE ${filtroU} AND u.id_estado_calidad IS NULL)::int AS pendientes_calidad,
+         (SELECT COUNT(*) FROM unidades u WHERE ${filtroU} AND u.id_estado_calidad = 1 AND u.id_caja IS NULL)::int AS liberadas_sin_empacar,
+         (SELECT COUNT(*) FROM unidades u WHERE ${filtroU} AND u.id_caja IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM detalle_caja dc
+               JOIN embarque_caja ec ON dc.id_caja = ec.id_caja AND ec.fecha_retiro IS NULL
+               JOIN embarque emb ON ec.id_embarque = emb.id AND emb.estado = 'Despachado'
+               WHERE dc.id_unidad = u.id AND dc.activo = TRUE))::int AS empacadas_sin_embarcar`,
+      baseParams
+    );
+    const causas = resCausas.rows[0];
+
     // INC-A: Balance de masa y diferencias entre cada etapa
     const diferenciaBalance = piezasEnsambladas - (piezasLiberadas + piezasScrap);
 
@@ -91,6 +114,12 @@ export class CierresTurnoRepository {
       piezas_embarcadas: piezasEmbarcadas,
       piezas_scrap: piezasScrap,
       diferencia_balance: diferenciaBalance,
+      piezas_reprobadas_pendientes: Number(causas.reprobadas_pendientes),
+      piezas_retrabajo: Number(causas.retrabajo),
+      piezas_retencion: Number(causas.retencion),
+      piezas_pendientes_calidad: Number(causas.pendientes_calidad),
+      piezas_liberadas_sin_empacar: Number(causas.liberadas_sin_empacar),
+      piezas_empacadas_sin_embarcar: Number(causas.empacadas_sin_embarcar),
       diferencias_entre_etapas: {
         ensamble_a_prueba: piezasEnsambladas - piezasProbadas,
         prueba_a_liberadas: piezasProbadas - piezasLiberadas,
@@ -132,6 +161,12 @@ export class CierresTurnoRepository {
       piezas_embarcadas: number;
       piezas_scrap: number;
       diferencia_balance: number;
+      piezas_reprobadas_pendientes?: number;
+      piezas_retrabajo?: number;
+      piezas_retencion?: number;
+      piezas_pendientes_calidad?: number;
+      piezas_liberadas_sin_empacar?: number;
+      piezas_empacadas_sin_embarcar?: number;
     };
     observaciones?: string;
   }): Promise<CierreTurno> {
@@ -140,9 +175,11 @@ export class CierresTurnoRepository {
       INSERT INTO cierres_turno (
         folio_cierre, fecha, id_turno, id_linea, id_lider,
         piezas_ensambladas, piezas_probadas, piezas_liberadas, piezas_empacadas, piezas_embarcadas, piezas_scrap,
-        diferencia_balance, estado, observaciones
+        diferencia_balance, estado, observaciones,
+        piezas_reprobadas_pendientes, piezas_retrabajo, piezas_retencion, piezas_pendientes_calidad,
+        piezas_liberadas_sin_empacar, piezas_empacadas_sin_embarcar
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Cerrado', $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Cerrado', $13, $14, $15, $16, $17, $18, $19)
       RETURNING *;
     `;
     const values = [
@@ -159,6 +196,12 @@ export class CierresTurnoRepository {
       data.metricas.piezas_scrap,
       data.metricas.diferencia_balance,
       data.observaciones || 'Cierre de turno formal',
+      data.metricas.piezas_reprobadas_pendientes ?? 0,
+      data.metricas.piezas_retrabajo ?? 0,
+      data.metricas.piezas_retencion ?? 0,
+      data.metricas.piezas_pendientes_calidad ?? 0,
+      data.metricas.piezas_liberadas_sin_empacar ?? 0,
+      data.metricas.piezas_empacadas_sin_embarcar ?? 0,
     ];
     const res = await pool.query(query, values);
     return res.rows[0];
@@ -166,9 +209,9 @@ export class CierresTurnoRepository {
 
   async getById(id: number): Promise<CierreTurno | null> {
     const query = `
-      SELECT ct.*, 
-             t.nombre_turno, 
-             l.nombre_linea, 
+      SELECT ct.*,
+             t.nombre_turno,
+             l.nombre_linea,
              u.nombre_completo as nombre_lider
       FROM cierres_turno ct
       JOIN turnos t ON ct.id_turno = t.id
@@ -235,16 +278,70 @@ export class CierresTurnoRepository {
     return res.rows[0] || null;
   }
 
+  // INC-D: un solo cierre por fecha, turno y línea
+  async existeCierre(fecha: string, idTurno: number, idLinea: number) {
+    const res = await pool.query(
+      'SELECT folio_cierre FROM cierres_turno WHERE fecha = $1 AND id_turno = $2 AND id_linea = $3 LIMIT 1',
+      [fecha, idTurno, idLinea]
+    );
+    return res.rows[0]?.folio_cierre ?? null;
+  }
+
+  // RF-08: aplica los valores corregidos capturados por el líder
+  async aplicarCorreccion(
+    id: number,
+    valores: Record<string, number>,
+    observaciones: string
+  ): Promise<CierreTurno | null> {
+    const res = await pool.query(
+      `UPDATE cierres_turno
+       SET piezas_ensambladas = $1, piezas_probadas = $2, piezas_liberadas = $3,
+           piezas_empacadas = $4, piezas_embarcadas = $5, piezas_scrap = $6,
+           diferencia_balance = $7, estado = 'Corregido', observaciones = $8
+       WHERE id = $9
+       RETURNING *;`,
+      [
+        valores.piezas_ensambladas,
+        valores.piezas_probadas,
+        valores.piezas_liberadas,
+        valores.piezas_empacadas,
+        valores.piezas_embarcadas,
+        valores.piezas_scrap,
+        valores.diferencia_balance,
+        observaciones,
+        id,
+      ]
+    );
+    return res.rows[0] || null;
+  }
+
+  // RF-29: objetivo del turno y línea (suma de los modelos)
+  async getObjetivoTurno(fecha: string, idTurno: number, idLinea: number): Promise<number | null> {
+    const res = await pool.query(
+      'SELECT SUM(cantidad_objetivo)::int AS total FROM objetivos WHERE fecha = $1 AND id_turno = $2 AND id_linea = $3',
+      [fecha, idTurno, idLinea]
+    );
+    return res.rows[0]?.total ?? null;
+  }
+
   async getAll(limit = 20): Promise<CierreTurno[]> {
     const query = `
-      SELECT ct.*, 
-             t.nombre_turno, 
-             l.nombre_linea, 
-             u.nombre_completo as nombre_lider
+      SELECT ct.*,
+             t.nombre_turno,
+             l.nombre_linea,
+             u.nombre_completo as nombre_lider,
+             obj.total::int as objetivo_turno,
+             CASE WHEN obj.total > 0 THEN ROUND(ct.piezas_liberadas * 100.0 / obj.total, 1)::float8 END as cumplimiento_pct
       FROM cierres_turno ct
       JOIN turnos t ON ct.id_turno = t.id
       JOIN lineas l ON ct.id_linea = l.id
       JOIN usuarios u ON ct.id_lider = u.id
+      -- RF-29: objetivo real del turno y la línea; cumplimiento = liberadas ÷ objetivo
+      LEFT JOIN LATERAL (
+        SELECT SUM(o.cantidad_objetivo) AS total
+        FROM objetivos o
+        WHERE o.fecha = ct.fecha AND o.id_turno = ct.id_turno AND o.id_linea = ct.id_linea
+      ) obj ON TRUE
       ORDER BY ct.id DESC
       LIMIT $1;
     `;

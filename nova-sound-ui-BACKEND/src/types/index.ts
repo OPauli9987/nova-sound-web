@@ -157,6 +157,11 @@ export interface Unidad {
   color?: string;
   nombre_estado?: string;
   permite_empaque?: boolean;
+  id_cliente_orden?: number;
+  nombre_cliente?: string;
+  id_modelo?: number;
+  id_color?: number;
+  embarcada?: boolean;
 }
 
 // BD-01 / BD-02 / RN-05..09: Cajas de empaque (sin cat_cajas; capacidad desde modelos)
@@ -212,6 +217,12 @@ export interface CierreTurno {
   piezas_embarcadas: number;
   piezas_scrap: number;
   diferencia_balance: number;
+  piezas_reprobadas_pendientes?: number;
+  piezas_retrabajo?: number;
+  piezas_retencion?: number;
+  piezas_pendientes_calidad?: number;
+  piezas_liberadas_sin_empacar?: number;
+  piezas_empacadas_sin_embarcar?: number;
   estado: 'Abierto' | 'Cerrado' | 'En Revisión' | 'Corregido';
   fecha_hora_cierre: string;
   observaciones?: string;
@@ -230,4 +241,5 @@ export interface SolicitudAutorizacion {
   comentario_resolucion: string | null;
   fecha_solicitud: string;
   fecha_resolucion: string | null;
+  datos_propuestos?: Record<string, number> | string | null; // RF-08: valores corregidos del cierre
 }

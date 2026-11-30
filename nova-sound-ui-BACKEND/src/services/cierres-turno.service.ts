@@ -1,16 +1,37 @@
 import { CierresTurnoRepository } from '../repositories/cierres-turno.repository.js';
 import { pool } from '../config/db.js';
 import { RolesEnum } from '../types/index.js';
+import { errorConEstado } from '../utils/errores.js';
+import { registrarAuditoria } from '../utils/auditoria.js';
+
+// RF-08: valores del cierre que el líder puede corregir
+export const CAMPOS_CORREGIBLES = [
+  'piezas_ensambladas',
+  'piezas_probadas',
+  'piezas_liberadas',
+  'piezas_empacadas',
+  'piezas_embarcadas',
+  'piezas_scrap',
+] as const;
+
+const fechaTexto = (f: any) => (typeof f === 'string' ? f.split('T')[0] : new Date(f).toISOString().split('T')[0]);
 
 export class CierresTurnoService {
   constructor(private repo = new CierresTurnoRepository(), private dbPool: any = pool) {}
 
   // INC-A / INC-D / RF-07 / RF-33: Cálculo de métricas por turno, línea y orden (opcional)
+  // RF-06: además de las etapas, el objetivo real del turno y el cumplimiento (liberadas ÷ objetivo)
   async calcularMetricas(fecha: string, idTurno: number, idLinea: number, idOrden?: number) {
     if (idOrden !== undefined) {
       return this.repo.getMetricasBalance(fecha, idTurno, idLinea, idOrden);
     }
-    return this.repo.getMetricasBalance(fecha, idTurno, idLinea);
+    const metricas = await this.repo.getMetricasBalance(fecha, idTurno, idLinea);
+    const objetivo = await this.repo.getObjetivoTurno(fecha, idTurno, idLinea);
+    return {
+      ...metricas,
+      objetivo,
+      cumplimiento_pct: objetivo ? Number(((metricas.piezas_liberadas / objetivo) * 100).toFixed(1)) : null,
+    };
   }
 
   async consolidarCierre(data: {
@@ -32,6 +53,15 @@ export class CierresTurnoService {
       if (e.statusCode === 403) throw e;
     }
 
+    // INC-D: un turno de una línea se cierra una sola vez; para cambiarlo se pide corrección
+    const folioExistente = await this.repo.existeCierre(data.fecha, data.id_turno, data.id_linea);
+    if (folioExistente) {
+      throw errorConEstado(
+        `Este turno ya tiene el cierre ${folioExistente}. Para cambiar sus cifras solicite una corrección.`,
+        409
+      );
+    }
+
     // 1. Calcular métricas reales de balance de masa
     const metricas = await this.repo.getMetricasBalance(data.fecha, data.id_turno, data.id_linea);
 
@@ -46,19 +76,15 @@ export class CierresTurnoService {
     });
 
     // 3. Registrar en bitácora unificada (RN-12 / BD-15)
-    await this.dbPool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        data.id_lider,
-        'Turnos',
-        'Cierre formal de turno consolidado',
-        'cierres_turno',
-        cierre.id,
-        JSON.stringify(metricas),
-        data.observaciones || 'Consolidación de fin de turno',
-      ]
-    );
+    await registrarAuditoria(this.dbPool, {
+      id_usuario: data.id_lider,
+      modulo: 'Turnos',
+      accion: 'Cierre formal de turno consolidado',
+      entidad: 'cierres_turno',
+      id_registro: cierre.id,
+      despues: JSON.stringify(metricas),
+      motivo: data.observaciones || 'Consolidación de fin de turno',
+    });
 
     return {
       ok: true,
@@ -96,6 +122,15 @@ export class CierresTurnoService {
       throw err;
     }
 
+    // RF-08: si la solicitud trae valores capturados, ya se aplicaron al aprobarla
+    if (solicitud.datos_propuestos) {
+      return {
+        ok: true,
+        mensaje: `La corrección del cierre ${cierreActual.folio_cierre} ya se aplicó al aprobar la solicitud ${solicitud.folio_solicitud}.`,
+        cierre: cierreActual,
+      };
+    }
+
     const fechaStr =
       typeof cierreActual.fecha === 'string'
         ? cierreActual.fecha.split('T')[0]
@@ -114,16 +149,13 @@ export class CierresTurnoService {
       data.observaciones || `Corregido bajo autorización ${solicitud.folio_solicitud}`
     );
 
-    await this.dbPool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo, id_autorizacion)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [
-        data.id_usuario,
-        'Turnos',
-        `Corrección autorizada de cierre ${cierreActual.folio_cierre}`,
-        'cierres_turno',
-        idCierre,
-        JSON.stringify({
+    await registrarAuditoria(this.dbPool, {
+      id_usuario: data.id_usuario,
+      modulo: 'Turnos',
+      accion: `Corrección autorizada de cierre ${cierreActual.folio_cierre}`,
+      entidad: 'cierres_turno',
+      id_registro: idCierre,
+      antes: JSON.stringify({
           piezas_ensambladas: cierreActual.piezas_ensambladas,
           piezas_probadas: cierreActual.piezas_probadas,
           piezas_liberadas: cierreActual.piezas_liberadas,
@@ -133,11 +165,10 @@ export class CierresTurnoService {
           diferencia_balance: cierreActual.diferencia_balance,
           estado: cierreActual.estado,
         }),
-        JSON.stringify(nuevasMetricas),
-        data.observaciones || solicitud.motivo,
-        solicitud.id,
-      ]
-    );
+      despues: JSON.stringify(nuevasMetricas),
+      motivo: data.observaciones || solicitud.motivo,
+      id_autorizacion: solicitud.id,
+    });
 
     return {
       ok: true,
@@ -153,9 +184,7 @@ export class CierresTurnoService {
       : await this.repo.getAll(100);
 
     if (idCierre && cierres.length === 0) {
-      const err = new Error(`El cierre de turno con ID ${idCierre} no existe.`);
-      (err as any).statusCode = 404;
-      throw err;
+      throw errorConEstado(`El cierre de turno con ID ${idCierre} no existe.`, 404);
     }
 
     const headers = [
@@ -171,32 +200,53 @@ export class CierresTurnoService {
       'Piezas Embarcadas',
       'Piezas Scrap',
       'Diferencia Balance',
+      // INC-A: dónde quedó la diferencia
+      'Reprobadas sin Re-prueba',
+      'En Retrabajo',
+      'En Retencion',
+      'Pendientes de Calidad',
+      'Liberadas sin Empacar',
+      'Empacadas sin Embarcar',
+      // RF-29: objetivo real del turno y cumplimiento = liberadas ÷ objetivo
+      'Objetivo',
+      'Cumplimiento %',
       'Estado',
       'Fecha Hora Cierre',
       'Observaciones',
     ];
 
-    const rows = cierres.map((c) => {
-      const fechaStr =
-        typeof c.fecha === 'string' ? c.fecha.split('T')[0] : new Date(c.fecha).toISOString().split('T')[0];
-      return [
-        c.folio_cierre,
-        fechaStr,
-        c.nombre_linea || `L${c.id_linea}`,
-        c.nombre_turno || `T${c.id_turno}`,
-        `"${String(c.nombre_lider || c.id_lider).replace(/"/g, '""')}"`,
-        c.piezas_ensambladas,
-        c.piezas_probadas,
-        c.piezas_liberadas,
-        c.piezas_empacadas,
-        c.piezas_embarcadas,
-        c.piezas_scrap,
-        c.diferencia_balance,
-        c.estado,
-        c.fecha_hora_cierre ? new Date(c.fecha_hora_cierre).toISOString() : '',
-        `"${String(c.observaciones || '').replace(/"/g, '""')}"`,
-      ].join(',');
-    });
+    const rows = await Promise.all(
+      cierres.map(async (c) => {
+        const fechaStr = fechaTexto(c.fecha);
+        const objetivo = await this.repo.getObjetivoTurno(fechaStr, c.id_turno, c.id_linea);
+        const cumplimiento = objetivo ? ((Number(c.piezas_liberadas) / objetivo) * 100).toFixed(1) : '';
+        return [
+          c.folio_cierre,
+          fechaStr,
+          c.nombre_linea || `L${c.id_linea}`,
+          c.nombre_turno || `T${c.id_turno}`,
+          `"${String(c.nombre_lider || c.id_lider).replace(/"/g, '""')}"`,
+          c.piezas_ensambladas,
+          c.piezas_probadas,
+          c.piezas_liberadas,
+          c.piezas_empacadas,
+          c.piezas_embarcadas,
+          c.piezas_scrap,
+          c.diferencia_balance,
+          c.piezas_reprobadas_pendientes ?? 0,
+          c.piezas_retrabajo ?? 0,
+          c.piezas_retencion ?? 0,
+          c.piezas_pendientes_calidad ?? 0,
+          c.piezas_liberadas_sin_empacar ?? 0,
+          c.piezas_empacadas_sin_embarcar ?? 0,
+          objetivo ?? '',
+          cumplimiento,
+          c.estado,
+          c.fecha_hora_cierre ? new Date(c.fecha_hora_cierre).toISOString() : '',
+          `"${String(c.observaciones || '').replace(/"/g, '""')}"`,
+        ].join(',');
+      })
+    );
 
     const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
     const filename = idCierre && cierres[0] ? `cierre_${cierres[0].folio_cierre}.csv` : 'cierres_turno_nova_sound.csv';

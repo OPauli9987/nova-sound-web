@@ -1,14 +1,12 @@
 // ==============================================================================
 // NOVA SOUND - CLIENTE HTTP CENTRALIZADO (SSOT API)
-// Inyecta automáticamente x-user-id y x-rol-id para auth.middleware.ts (RBAC)
+// Envía el token de sesión (Authorization: Bearer) emitido por POST /auth/login
 // ==============================================================================
 
 export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
 
-export const IS_STATIC_REMOTE_DEMO =
-  typeof window !== 'undefined' &&
-  !['localhost', '127.0.0.1'].includes(window.location.hostname) &&
-  !import.meta.env.VITE_API_URL;
+// D1: el modo demostración (datos ficticios, sin backend) solo existe si se activa a propósito
+export const IS_STATIC_REMOTE_DEMO = import.meta.env.VITE_DEMO_MODE === 'true';
 
 export type ApiRow = Record<string, unknown>;
 
@@ -18,17 +16,27 @@ export interface ApiActionResponse<T = ApiRow> {
   data: T;
 }
 
+// RF-01: fila de la importación que no entró y su motivo
+export interface FilaRechazada {
+  fila: number;
+  folio: string | null;
+  motivo: string;
+}
+
 export type ApiResult<T> =
   | { ok: true; data: T }
-  | { ok: false; status: number; error: string };
+  | { ok: false; status: number; error: string; detalle?: unknown };
 
-let currentAuthHeaders: Record<string, string> = {};
+let tokenSesion: string | null = null;
+let alSesionInvalida: (() => void) | null = null;
 
-export function setApiAuthHeaders(userId?: number | null, rolId?: number | null) {
-  const headers: Record<string, string> = {};
-  if (userId && userId > 0) headers['x-user-id'] = String(userId);
-  if (rolId && rolId > 0) headers['x-rol-id'] = String(rolId);
-  currentAuthHeaders = headers;
+export function setApiToken(token: string | null) {
+  tokenSesion = token;
+}
+
+/** Se llama cuando el backend responde 401 (sesión vencida, inválida o cuenta desactivada). */
+export function onSesionInvalida(fn: (() => void) | null) {
+  alSesionInvalida = fn;
 }
 
 export async function apiRequest<T>(
@@ -51,7 +59,7 @@ export async function apiRequest<T>(
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        ...currentAuthHeaders,
+        ...(tokenSesion ? { Authorization: `Bearer ${tokenSesion}` } : {}),
         ...(options.headers || {}),
       },
     });
@@ -60,15 +68,45 @@ export async function apiRequest<T>(
     const isJson = contentType.includes('application/json');
     const payload = isJson ? await response.json() : await response.text();
 
+    if (response.status === 401 && normalizedPath !== '/auth/login') {
+      alSesionInvalida?.();
+    }
+
     if (!response.ok) {
       const errorMsg =
         (typeof payload === 'object' && payload !== null && (payload.error || payload.message)) ||
         (typeof payload === 'string' && payload) ||
         `Error HTTP ${response.status}`;
-      return { ok: false, status: response.status, error: String(errorMsg) };
+      // detalle: cuerpo completo del error (p. ej. el reporte por fila de la importación)
+      return { ok: false, status: response.status, error: String(errorMsg), detalle: payload };
     }
 
     return { ok: true, data: payload as T };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: `No se pudo conectar con el servidor API (${API_URL}). Verifica que el backend esté encendido.`,
+    };
+  }
+}
+
+// RF-29: descarga un archivo generado por el backend (por ejemplo, el CSV del cierre de turno)
+export async function descargarArchivo(path: string, metodo: 'GET' | 'POST' = 'GET'): Promise<ApiResult<Blob>> {
+  if (IS_STATIC_REMOTE_DEMO) {
+    return { ok: false, status: 0, error: 'Modo demo estático sin servidor API remoto.' };
+  }
+  try {
+    const response = await fetch(`${API_URL}${path}`, {
+      method: metodo,
+      headers: tokenSesion ? { Authorization: `Bearer ${tokenSesion}` } : {},
+    });
+    if (response.status === 401) alSesionInvalida?.();
+    if (!response.ok) {
+      const cuerpo = await response.json().catch(() => null);
+      return { ok: false, status: response.status, error: String(cuerpo?.error || `Error HTTP ${response.status}`) };
+    }
+    return { ok: true, data: await response.blob() };
   } catch {
     return {
       ok: false,
@@ -84,6 +122,9 @@ export async function apiRequest<T>(
 
 export interface LoginResponse {
   ok: boolean;
+  token: string;
+  expira_en: string;
+  sesion: { id_linea: number | null; id_turno: number | null };
   usuario: {
     id: number;
     nomina: string;
@@ -105,10 +146,10 @@ export interface HealthResponse {
 }
 
 export const authApi = {
-  login: (login: string, contrasena: string) =>
+  login: (login: string, contrasena: string, idLinea: number, idTurno: number) =>
     apiRequest<LoginResponse>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ login, contrasena }),
+      body: JSON.stringify({ login, contrasena, id_linea: idLinea, id_turno: idTurno }),
     }),
 };
 
@@ -160,6 +201,7 @@ export const ordenesApi = {
       id_linea_asignada?: number | null;
       estado?: string;
       id_usuario?: number;
+      motivo?: string; // RN-12: obligatorio en toda edición o cancelación
     }
   ) =>
     apiRequest<ApiActionResponse>(`/ordenes/${idOrden}`, {
@@ -167,14 +209,20 @@ export const ordenesApi = {
       body: JSON.stringify(payload),
     }),
   importar: (payload: { csv?: string; ordenes?: ApiRow[]; id_usuario?: number }) =>
-    apiRequest<{ ok: boolean; mensaje?: string; total_importadas: number; data: ApiRow[] }>('/ordenes/importar', {
+    apiRequest<{
+      ok: boolean;
+      mensaje?: string;
+      total_importadas: number;
+      importadas: ApiRow[];
+      rechazadas: FilaRechazada[];
+    }>('/ordenes/importar', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  asignarLinea: (idOrden: number, idLinea: number, idUsuario?: number) =>
+  asignarLinea: (idOrden: number, idLinea: number, idUsuario?: number, motivo?: string) =>
     apiRequest<{ ok: boolean; data: ApiRow }>(`/ordenes/${idOrden}/asignar-linea`, {
       method: 'PATCH',
-      body: JSON.stringify({ id_linea: idLinea, id_usuario: idUsuario }),
+      body: JSON.stringify({ id_linea: idLinea, id_usuario: idUsuario, motivo }),
     }),
 };
 
@@ -194,8 +242,9 @@ export const ensambleApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  // DOC-10: basta la orden; el backend liga el defecto a su último conteo
   registrarDefecto: (payload: {
-    id_ensamble: number;
+    id_orden: number;
     id_defecto: number;
     cantidad?: number;
     motivo: string;
@@ -220,6 +269,7 @@ export const pruebasApi = {
     valida_bluetooth: boolean;
     id_defecto?: number;
     descripcion_defecto?: string;
+    id_prueba_origen?: number;
   }) =>
     apiRequest<{ aprobado: boolean; numero_serie?: string | null; data?: ApiRow; unidad?: ApiRow; mensaje?: string }>(
       '/pruebas/evaluar',
@@ -228,6 +278,9 @@ export const pruebasApi = {
         body: JSON.stringify(payload),
       }
     ),
+  // CASO-02: reprobadas de la orden que esperan re-prueba
+  pendientes: (idOrden: number) =>
+    apiRequest<Array<{ id: number; fecha_hora: string; defecto: string | null }>>(`/pruebas/pendientes?id_orden=${idOrden}`),
 };
 
 export const unidadesApi = {
@@ -311,6 +364,18 @@ export const embarquesApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  // Cancelación real del embarque (no despachado), con motivo
+  cancelar: (idEmbarque: number, motivo: string) =>
+    apiRequest<ApiActionResponse>(`/embarques/${idEmbarque}/cancelar`, {
+      method: 'PATCH',
+      body: JSON.stringify({ motivo }),
+    }),
+  // RF-22: transportista, fecha programada y observaciones (pedido y cliente quedan fijos)
+  actualizar: (idEmbarque: number, cambios: { id_transportista?: number; fecha_programada?: string; observaciones?: string }) =>
+    apiRequest<ApiActionResponse>(`/embarques/${idEmbarque}`, {
+      method: 'PATCH',
+      body: JSON.stringify(cambios),
+    }),
   despachar: (idEmbarque: number, idUsuario?: number) =>
     apiRequest<ApiActionResponse>(`/embarques/${idEmbarque}/despachar`, {
       method: 'PATCH',
@@ -320,6 +385,9 @@ export const embarquesApi = {
 
 export const turnosApi = {
   getCierres: (limit = 20) => apiRequest<ApiRow[]>(`/turnos/cierres?limit=${limit}`),
+  // RF-06 / INC-A: métricas del turno calculadas en el backend (mismas reglas que el cierre)
+  getMetricas: (fecha: string, idTurno: number, idLinea: number) =>
+    apiRequest<MetricasTurno>(`/turnos/metricas${aQuery({ fecha, id_turno: idTurno, id_linea: idLinea })}`),
   consolidarCierre: (payload: {
     fecha?: string;
     id_turno: number;
@@ -341,6 +409,7 @@ export const autorizacionesApi = {
     id_referencia: number;
     id_usuario_solicita?: number;
     motivo: string;
+    valores_corregidos?: Record<string, number>;
   }) =>
     apiRequest<ApiRow>('/autorizaciones/solicitar', {
       method: 'POST',
@@ -358,16 +427,166 @@ export const autorizacionesApi = {
 
 export const adminApi = {
   getParametros: () => apiRequest<ApiRow[]>('/parametros'),
+  // RF-32: usuarios
+  getUsuarios: () => apiRequest<ApiRow[]>('/usuarios'),
+  crearUsuario: (payload: { nomina: string; nombre_completo: string; usuario_login: string; id_rol: number; contrasena: string }) =>
+    apiRequest<ApiRow>('/usuarios', { method: 'POST', body: JSON.stringify(payload) }),
+  actualizarUsuario: (
+    id: number,
+    payload: { nomina?: string; nombre_completo?: string; usuario_login?: string; id_rol?: number; contrasena?: string }
+  ) => apiRequest<ApiRow>(`/usuarios/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  cambiarEstadoUsuario: (id: number) => apiRequest<ApiRow>(`/usuarios/${id}/toggle-activo`, { method: 'PATCH', body: '{}' }),
+  // RF-32: catálogos (alta, edición y desactivación)
+  getCatalogo: (tipo: TipoCatalogo) => apiRequest<ApiRow[]>(`/catalogos/${tipo}`),
+  crearCatalogo: (tipo: TipoCatalogo, payload: Record<string, unknown>) =>
+    apiRequest<ApiRow>(`/catalogos/${tipo}`, { method: 'POST', body: JSON.stringify(payload) }),
+  actualizarCatalogo: (tipo: TipoCatalogo, id: number, payload: Record<string, unknown>) =>
+    apiRequest<ApiRow>(`/catalogos/${tipo}/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  // Monitoreo de Sistema con datos reales
+  getResumen: () => apiRequest<ResumenSistema>('/sistema/resumen'),
+  // DOC-07: historial de respaldos (el respaldo se genera con descargarArchivo('/respaldos', 'POST'))
+  getRespaldos: () => apiRequest<ApiRow[]>('/respaldos'),
   updateParametro: (id: number, valor: string | number | boolean) =>
     apiRequest<ApiRow>(`/parametros/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ valor }),
     }),
-  getBitacora: () => apiRequest<ApiRow[]>('/bitacora'),
-  createBitacora: (payload: { id_usuario: number; modulo: string; accion: string; motivo?: string }) =>
-    apiRequest<ApiRow>('/bitacora', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  // RF-30: bitácora con filtros y paginación
+  getBitacora: (filtros: { fecha_desde?: string; fecha_hasta?: string; modulo?: string; texto?: string; pagina?: number; por_pagina?: number } = {}) =>
+    apiRequest<{ total: number; pagina: number; por_pagina: number; modulos: string[]; filas: ApiRow[] }>(`/bitacora${aQuery({ ...filtros })}`),
 };
 
+// ==============================================================================
+// B6 · REPORTES CON DATOS REALES (RF-24, RF-26, RF-27, RF-28, RF-15, RF-05)
+// ==============================================================================
+
+export type TipoCatalogo = 'modelos' | 'colores' | 'clientes' | 'defectos';
+
+export interface FiltrosReporte {
+  fecha_desde?: string;
+  fecha_hasta?: string;
+  id_linea?: number;
+  id_turno?: number;
+  id_modelo?: number;
+  id_orden?: number;
+}
+
+export interface DistribucionCalidad {
+  aprobadas: number;
+  en_retrabajo: number;
+  en_retencion: number;
+  scrap: number;
+  pendientes: number;
+  total_unidades: number;
+  porcentaje_rechazo: number;
+}
+
+export interface FilaProduccion {
+  fecha: string;
+  id_turno: number;
+  nombre_turno: string;
+  id_linea: number;
+  nombre_linea: string;
+  id_modelo: number;
+  nombre_modelo: string;
+  objetivo: number | null;
+  ensambladas: number;
+  probadas: number;
+  liberadas: number;
+  scrap: number;
+  cumplimiento_pct: number | null;
+}
+
+export interface FilaProduccionOrden {
+  id_orden: number;
+  folio: string;
+  nombre_modelo: string;
+  id_linea: number | null;
+  cantidad: number;
+  ensambladas: number;
+  probadas: number;
+  liberadas: number;
+}
+
+export interface CajasPorCliente {
+  id_cliente: number;
+  nombre_cliente: string;
+  cajas_en_preparacion: number;
+  cajas_pendientes_embarque: number;
+  cajas_en_embarque_programado: number;
+  cajas_embarcadas: number;
+  total_cajas: number;
+}
+
+export interface MetricasTurno {
+  piezas_ensambladas: number;
+  piezas_probadas: number;
+  piezas_liberadas: number;
+  piezas_empacadas: number;
+  piezas_embarcadas: number;
+  piezas_scrap: number;
+  diferencia_balance: number;
+  piezas_reprobadas_pendientes: number;
+  piezas_retrabajo: number;
+  piezas_retencion: number;
+  piezas_pendientes_calidad: number;
+  piezas_liberadas_sin_empacar: number;
+  piezas_empacadas_sin_embarcar: number;
+  objetivo: number | null;
+  cumplimiento_pct: number | null;
+}
+
+/** Arma el query string omitiendo valores vacíos. */
+export function aQuery(filtros: Record<string, unknown>) {
+  const q = new URLSearchParams();
+  Object.entries(filtros).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '' && v !== 0) q.set(k, String(v));
+  });
+  const texto = q.toString();
+  return texto ? `?${texto}` : '';
+}
+
+export const reportesApi = {
+  distribucion: (f: FiltrosReporte) => apiRequest<DistribucionCalidad>(`/reportes/distribucion-calidad${aQuery({ ...f })}`),
+  rechazoPorGrupo: (f: FiltrosReporte, agrupar: 'modelo' | 'linea' | 'turno') =>
+    apiRequest<Array<DistribucionCalidad & { id_grupo: number; nombre_grupo: string }>>(
+      `/reportes/distribucion-calidad${aQuery({ ...f, agrupar_por: agrupar })}`
+    ),
+  pareto: (f: FiltrosReporte, idEstadoResultado?: number) =>
+    apiRequest<Array<{ id_defecto: number; categoria: string; descripcion: string; severidad: string; total_incidencias: number; porcentaje: number }>>(
+      `/reportes/pareto-defectos${aQuery({ ...f, id_estado_resultado: idEstadoResultado })}`
+    ),
+  produccionVsObjetivo: (f: FiltrosReporte) =>
+    apiRequest<{ filas: FilaProduccion[]; por_orden: FilaProduccionOrden[] }>(`/reportes/produccion-vs-objetivo${aQuery({ ...f })}`),
+  cajasPorCliente: () => apiRequest<CajasPorCliente[]>('/reportes/cajas-por-cliente'),
+  objetivos: (f: { fecha?: string; id_turno?: number; id_linea?: number; id_modelo?: number }) =>
+    apiRequest<ApiRow[]>(`/objetivos${aQuery({ ...f })}`),
+  guardarObjetivo: (payload: { fecha: string; id_turno: number; id_linea: number; id_modelo: number; cantidad_objetivo: number }) =>
+    apiRequest<ApiRow>('/objetivos', { method: 'POST', body: JSON.stringify(payload) }),
+  rutaExportar: (f: FiltrosReporte) => `/reportes/exportar${aQuery({ ...f })}`,
+};
+
+// RNF-03: historial de operaciones de un embarque
+export const embarquesHistorialApi = {
+  get: (idEmbarque: number) => apiRequest<ApiRow[]>(`/embarques/${idEmbarque}/historial`),
+};
+
+// DOC-02: línea de tiempo de una orden
+export const ordenesHistorialApi = {
+  get: (idOrden: number) =>
+    apiRequest<Array<{ id: number; fecha_hora: string; accion: string; estado_anterior: string | null; estado_nuevo: string | null; comentario: string | null; usuario_nombre: string }>>(
+      `/ordenes/${idOrden}/historial`
+    ),
+};
+
+export interface ResumenSistema {
+  base_datos: string;
+  usuarios_activos: number;
+  usuarios_inactivos: number;
+  movimientos_bitacora_hoy: number;
+  autorizaciones_pendientes: number;
+  ultimo_respaldo: { fecha_hora: string; exitoso: boolean; archivo_respaldo: string | null; usuario_login: string | null } | null;
+  modo_mantenimiento: boolean;
+  mensaje_mantenimiento: string;
+  servidor_activo_desde: string;
+}

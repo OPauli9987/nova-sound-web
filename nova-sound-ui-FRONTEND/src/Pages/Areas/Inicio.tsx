@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import { usePlanta } from '../../context/PlantaContext';
+import { reportesApi, type DistribucionCalidad } from '../../services/apiClient';
 
 export default function Inicio() {
   const {
@@ -8,11 +10,26 @@ export default function Inicio() {
     cierresTurno,
     cajas,
     modoMantenimiento,
+    tienePermiso,
   } = usePlanta();
 
-  const totalUnidades = unidades.length;
-  const aprobadas = unidades.filter((u) => u.id_estado_calidad === 1).length;
-  const enRetencion = unidades.filter((u) => u.id_estado_calidad === 3).length;
+  // RF-31: con permiso de reportes, las cifras de Calidad salen del backend (todas las unidades, no la muestra cargada)
+  const puedeConsultar = tienePermiso('REPORTES_CONSULTAR');
+  const [distribucion, setDistribucion] = useState<DistribucionCalidad | null>(null);
+  useEffect(() => {
+    if (!puedeConsultar) return;
+    let vigente = true;
+    reportesApi.distribucion({}).then((res) => {
+      if (vigente && res.ok) setDistribucion(res.data);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [puedeConsultar, unidades]);
+
+  const totalUnidades = distribucion?.total_unidades ?? unidades.length;
+  const aprobadas = distribucion?.aprobadas ?? unidades.filter((u) => u.id_estado_calidad === 1).length;
+  const enRetencion = distribucion?.en_retencion ?? unidades.filter((u) => u.id_estado_calidad === 3).length;
   const cajasCerradas = cajas.filter((c) => c.estado === 'Cerrada').length;
 
   return (
@@ -82,7 +99,7 @@ export default function Inicio() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">ESTADO TÁCTICO DE LÍNEAS DE PRODUCCIÓN</span>
-            <span className="badge badge-accent">MONITOR_PISO</span>
+            <span className="badge badge-accent">MONITOR DE PISO</span>
           </div>
           <div className="panel-body">
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '1.25rem' }}>
@@ -144,7 +161,7 @@ export default function Inicio() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">ÓRDENES EN PROCESO DE MANUFACTURA</span>
-              <span className="badge badge-accent">ACTIVE_ORDERS</span>
+              <span className="badge badge-accent">ÓRDENES ACTIVAS</span>
             </div>
             <div className="panel-body" style={{ padding: 0 }}>
               <div className="table-container">
@@ -196,7 +213,7 @@ export default function Inicio() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">ÚLTIMOS CIERRES DE TURNO</span>
-              <span className="badge badge-accent">GOVERNANCE</span>
+              <span className="badge badge-accent">AUTORIZACIONES</span>
             </div>
             <div className="panel-body">
               {cierresTurno.length === 0 ? (
@@ -220,7 +237,7 @@ export default function Inicio() {
                           Línea {c.linea_nombre} - Turno {c.turno_nombre}
                         </strong>
                         <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--carbon-900)', fontWeight: 800 }}>
-                          {c.cumplimiento_pct}%
+                          {c.cumplimiento_pct === null ? 'Sin objetivo' : `${c.cumplimiento_pct}%`}
                         </span>
                       </div>
                       <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>

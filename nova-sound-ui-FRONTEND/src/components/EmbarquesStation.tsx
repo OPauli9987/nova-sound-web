@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import CajasPorClientePanel from './common/CajasPorClientePanel';
+import { embarquesHistorialApi, type ApiRow } from '../services/apiClient';
 import {
   usePlanta,
   CATALOGO_CLIENTES,
@@ -14,6 +16,8 @@ export default function EmbarquesStation() {
     crearEmbarque,
     asignarCajaEmbarque,
     retirarCajaEmbarque,
+    actualizarEmbarque,
+    cancelarEmbarque,
     despacharEmbarque,
     tienePermiso,
   } = usePlanta();
@@ -25,16 +29,11 @@ export default function EmbarquesStation() {
   const [busquedaEmb, setBusquedaEmb] = useState<string>('');
   const [filtroClienteEmb, setFiltroClienteEmb] = useState<string>('Todos');
   const [filtroEstadoEmb, setFiltroEstadoEmb] = useState<string>('Todos');
-  const [canceladosLocal, setCanceladosLocal] = useState<number[]>([]);
-  const [edicionesLocal, setEdicionesLocal] = useState<
-    Record<number, { pedido: string; cliente: string; transportista: string; fechaProg: string; obs: string }>
-  >({});
-
-  // Estado temporal del modal Editar Embarque
+  // Estado temporal del modal Editar Embarque (RF-22: pedido y cliente quedan fijos)
   const [editRef, setEditRef] = useState<string>('');
   const [editPedido, setEditPedido] = useState<string>('');
   const [editCliente, setEditCliente] = useState<string>('');
-  const [editTransportista, setEditTransportista] = useState<string>('');
+  const [editTransportista, setEditTransportista] = useState<number>(CATALOGO_TRANSPORTISTAS[0].id);
   const [editFechaProg, setEditFechaProg] = useState<string>('');
   const [editObs, setEditObs] = useState<string>('');
 
@@ -48,25 +47,26 @@ export default function EmbarquesStation() {
   const [obs, setObs] = useState<string>('Embarque prioritario con sello de seguridad');
 
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
+  // RNF-03: historial de operaciones del embarque (quién, cuándo y qué)
+  const [historial, setHistorial] = useState<ApiRow[] | null>(null);
+  const verHistorial = async (idEmbarque: number) => {
+    const res = await embarquesHistorialApi.get(idEmbarque);
+    if (res.ok) setHistorial(res.data);
+    else setMensaje({ tipo: 'err', texto: res.error });
+  };
 
   const embarqueBase = embarques.find((e) => e.id === embarqueSeleccionadoId) || embarques[0];
-  const edicionActiva = embarqueBase ? edicionesLocal[embarqueBase.id] : undefined;
   const embarqueActual = embarqueBase
     ? {
         ...embarqueBase,
-        id_pedido: edicionActiva?.pedido ?? embarqueBase.id_pedido,
-        cliente_nombre: edicionActiva?.cliente ?? embarqueBase.cliente_nombre,
-        transportista_nombre: edicionActiva?.transportista ?? embarqueBase.transportista_nombre,
-        fecha_programada: edicionActiva?.fechaProg ?? embarqueBase.fecha_programada,
-        estado: canceladosLocal.includes(embarqueBase.id) ? 'Cancelado' : embarqueBase.estado,
+        estado: embarqueBase.estado,
       }
     : undefined;
 
   const embarquesFiltrados = embarques.filter((e) => {
-    const ed = edicionesLocal[e.id];
-    const pedidoVis = ed?.pedido ?? e.id_pedido;
-    const clienteVis = ed?.cliente ?? (e.cliente_nombre || '');
-    const estadoVis = canceladosLocal.includes(e.id) ? 'Cancelado' : e.estado;
+    const pedidoVis = e.id_pedido;
+    const clienteVis = e.cliente_nombre || '';
+    const estadoVis = e.estado;
     const q = busquedaEmb.trim().toLowerCase();
     const matchQ =
       !q ||
@@ -80,32 +80,30 @@ export default function EmbarquesStation() {
   const abrirModalEditar = (embId: number) => {
     const target = embarques.find((x) => x.id === embId);
     if (!target) return;
-    const ed = edicionesLocal[target.id];
     setEmbarqueSeleccionadoId(target.id);
     setEditRef(target.referencia_embarque);
-    setEditPedido(String(ed?.pedido ?? target.id_pedido));
-    setEditCliente(ed?.cliente ?? (target.cliente_nombre || CATALOGO_CLIENTES[0].nombre_cliente));
-    setEditTransportista(ed?.transportista ?? (target.transportista_nombre || CATALOGO_TRANSPORTISTAS[0].nombre));
-    setEditFechaProg(ed?.fechaProg ?? target.fecha_programada);
-    setEditObs(ed?.obs ?? '');
+    setEditPedido(String(target.id_pedido));
+    setEditCliente(target.cliente_nombre || '');
+    setEditTransportista(target.id_transportista);
+    setEditFechaProg(String(target.fecha_programada || '').substring(0, 10));
+    setEditObs(target.observaciones ?? '');
     setModalEditar(true);
   };
 
-  const handleGuardarEdicion = (ev: React.FormEvent) => {
+  const handleGuardarEdicion = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!embarqueBase) return;
-    setEdicionesLocal((prev) => ({
-      ...prev,
-      [embarqueBase.id]: {
-        pedido: editPedido,
-        cliente: editCliente,
-        transportista: editTransportista,
-        fechaProg: editFechaProg,
-        obs: editObs,
-      },
-    }));
-    setModalEditar(false);
-    setMensaje({ tipo: 'ok', texto: `Cambios guardados en embarque ${editRef}` });
+    const res = await actualizarEmbarque(embarqueBase.id, {
+      id_transportista: editTransportista,
+      fecha_programada: editFechaProg,
+      observaciones: editObs,
+    });
+    if (res.ok) {
+      setModalEditar(false);
+      setMensaje({ tipo: 'ok', texto: `Cambios guardados en embarque ${editRef}` });
+    } else {
+      setMensaje({ tipo: 'err', texto: res.error || 'No se pudieron guardar los cambios' });
+    }
   };
   const cajasAsignadasIds = embarqueActual ? cajasAsignadasEmbarque[embarqueActual.id] || [] : [];
   const cajasAsignadas = cajas.filter((c) => cajasAsignadasIds.includes(c.id));
@@ -147,7 +145,14 @@ export default function EmbarquesStation() {
 
   const handleRetirarCaja = async (cajaId: number) => {
     if (!embarqueActual) return;
-    const res = await retirarCajaEmbarque(embarqueActual.id, cajaId);
+    // RF-22: el retiro de una caja queda registrado con su motivo
+    const motivo = window.prompt(`Motivo para retirar la caja #${cajaId} del embarque (mínimo 5 caracteres):`)?.trim();
+    if (motivo === undefined) return;
+    if (motivo.length < 5) {
+      setMensaje({ tipo: 'err', texto: 'Se requiere un motivo válido para retirar una caja del embarque.' });
+      return;
+    }
+    const res = await retirarCajaEmbarque(embarqueActual.id, cajaId, motivo);
     if (res.ok) {
       setMensaje({ tipo: 'ok', texto: `Caja #${cajaId} retirada del embarque` });
     } else {
@@ -199,7 +204,7 @@ export default function EmbarquesStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -239,7 +244,7 @@ export default function EmbarquesStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">EMBARQUES PROGRAMADOS ({embarquesFiltrados.length})</span>
-            <span className="badge badge-accent">DESPACHO_LOG</span>
+            <span className="badge badge-accent">REGISTRO DE DESPACHOS</span>
           </div>
           {/* BARRA DE FILTROS (BUSCAR / CLIENTE / ESTADO) */}
           <div
@@ -314,8 +319,7 @@ export default function EmbarquesStation() {
                       ? cajasAsignadasEmbarque[e.id].length
                       : e.total_cajas || 0;
                     const seleccionado = e.id === embarqueActual?.id;
-                    const ed = edicionesLocal[e.id];
-                    const estadoVis = canceladosLocal.includes(e.id) ? 'Cancelado' : e.estado;
+                    const estadoVis = e.estado;
                     return (
                       <tr
                         key={e.id}
@@ -326,10 +330,10 @@ export default function EmbarquesStation() {
                         onClick={() => setEmbarqueSeleccionadoId(e.id)}
                       >
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{e.referencia_embarque}</td>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{ed?.pedido ?? e.id_pedido}</td>
-                        <td>{ed?.cliente ?? e.cliente_nombre}</td>
-                        <td>{ed?.transportista ?? e.transportista_nombre}</td>
-                        <td style={{ fontFamily: 'var(--font-mono)' }}>{ed?.fechaProg ?? e.fecha_programada}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{e.id_pedido}</td>
+                        <td>{e.cliente_nombre}</td>
+                        <td>{e.transportista_nombre}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{e.fecha_programada}</td>
                         <td>{countCajas} Cajas</td>
                         <td>
                           <span className={`badge ${estadoVis === 'Despachado' ? 'badge-ok' : estadoVis === 'Cancelado' ? 'badge-danger' : 'badge-info'}`}>
@@ -348,7 +352,7 @@ export default function EmbarquesStation() {
                             </button>
                             <button
                               type="button"
-                              disabled={!puedeEmbarcar}
+                              disabled={!puedeEmbarcar || estadoVis === 'Despachado' || estadoVis === 'Cancelado'}
                               className="btn btn-outline"
                               style={{ height: '1.8rem', padding: '0 0.55rem', fontSize: '0.65rem' }}
                               onClick={() => abrirModalEditar(e.id)}
@@ -377,15 +381,19 @@ export default function EmbarquesStation() {
                 </span>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem' }}>
-                {embarqueActual.estado !== 'Despachado' && (
+                {embarqueActual.estado !== 'Despachado' && embarqueActual.estado !== 'Cancelado' && (
                   <button
                     type="button"
                     disabled={!puedeEmbarcar}
-                    onClick={() => {
-                      setCanceladosLocal((prev) =>
-                        prev.includes(embarqueActual.id) ? prev : [...prev, embarqueActual.id]
+                    onClick={async () => {
+                      const motivo = window.prompt(`Motivo para cancelar el embarque ${embarqueActual.referencia_embarque} (mínimo 5 caracteres):`);
+                      if (motivo === null) return;
+                      const res = await cancelarEmbarque(embarqueActual.id, motivo);
+                      setMensaje(
+                        res.ok
+                          ? { tipo: 'ok', texto: `Embarque ${embarqueActual.referencia_embarque} cancelado; sus cajas quedaron libres` }
+                          : { tipo: 'err', texto: res.error || 'No se pudo cancelar el embarque' }
                       );
-                      setMensaje({ tipo: 'err', texto: `Embarque ${embarqueActual.referencia_embarque} marcado como Cancelado` });
                     }}
                     className="btn btn-danger"
                     style={{ height: '2rem', fontSize: '0.72rem' }}
@@ -395,7 +403,15 @@ export default function EmbarquesStation() {
                 )}
                 <button
                   type="button"
-                  disabled={!puedeEmbarcar}
+                  onClick={() => void verHistorial(embarqueActual.id)}
+                  className="btn btn-outline"
+                  style={{ height: '2rem', fontSize: '0.72rem' }}
+                >
+                  HISTORIAL
+                </button>
+                <button
+                  type="button"
+                  disabled={!puedeEmbarcar || embarqueActual.estado === 'Despachado' || embarqueActual.estado === 'Cancelado'}
                   onClick={() => abrirModalEditar(embarqueActual.id)}
                   className="btn btn-outline"
                   style={{ height: '2rem', fontSize: '0.72rem' }}
@@ -648,7 +664,58 @@ export default function EmbarquesStation() {
             </div>
           </div>
         </div>
+        {/* RF-24: cajas por cliente (preparadas, pendientes y embarcadas) */}
+        <CajasPorClientePanel refrescar={embarques.length + cajas.length} />
       </div>
+
+      {/* MODAL HISTORIAL DEL EMBARQUE (RNF-03) */}
+      {historial && (
+        <div className="modal-overlay">
+          <div className="modal-content">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <span className="station-title" style={{ fontSize: '1.1rem' }}>
+                HISTORIAL · {embarqueActual?.referencia_embarque}
+              </span>
+              <button onClick={() => setHistorial(null)} className="btn btn-outline" style={{ height: '2rem' }}>
+                CERRAR
+              </button>
+            </div>
+            <table className="tech-table">
+              <thead>
+                <tr>
+                  <th>FECHA Y HORA</th>
+                  <th>USUARIO</th>
+                  <th>OPERACIÓN</th>
+                  <th>ESTADO</th>
+                  <th>DETALLE</th>
+                </tr>
+              </thead>
+              <tbody>
+                {historial.length === 0 && (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)' }}>Sin operaciones registradas</td>
+                  </tr>
+                )}
+                {historial.map((h) => (
+                  <tr key={String(h.id)}>
+                    <td style={{ fontFamily: 'var(--font-mono)' }}>{String(h.fecha_hora ?? h.fecha ?? '').replace('T', ' ').substring(0, 16)}</td>
+                    <td>{String(h.usuario_nombre ?? '')}</td>
+                    <td style={{ fontWeight: 700 }}>{String(h.operacion ?? '')}</td>
+                    <td style={{ fontSize: '0.72rem' }}>
+                      {h.estado_anterior ? `${String(h.estado_anterior)} → ` : ''}
+                      {String(h.estado_nuevo ?? '')}
+                    </td>
+                    <td style={{ fontSize: '0.72rem' }}>
+                      {String(h.detalle ?? '')}
+                      {h.codigo_caja ? ` (${String(h.codigo_caja)})` : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* MODAL EDITAR EMBARQUE (SPEC ORIGINAL PÁG. 8 ABAJO) */}
       {modalEditar && (
@@ -669,30 +736,26 @@ export default function EmbarquesStation() {
                   <input type="text" readOnly className="form-input" value={editRef} />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">PEDIDO</label>
-                  <input type="text" required className="form-input" value={editPedido} onChange={(e) => setEditPedido(e.target.value)} />
+                  <label className="form-label">PEDIDO (NO EDITABLE)</label>
+                  <input type="text" readOnly className="form-input" value={editPedido} />
                 </div>
               </div>
               <div className="form-group">
-                <label className="form-label">CLIENTE</label>
-                <select className="form-select" value={editCliente} onChange={(e) => setEditCliente(e.target.value)}>
-                  {CATALOGO_CLIENTES.map((c) => (
-                    <option key={c.id} value={c.nombre_cliente}>{c.nombre_cliente}</option>
-                  ))}
-                </select>
+                <label className="form-label">CLIENTE (NO EDITABLE)</label>
+                <input type="text" readOnly className="form-input" value={editCliente} />
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
                 <div className="form-group">
                   <label className="form-label">TRANSPORTISTA</label>
-                  <select className="form-select" value={editTransportista} onChange={(e) => setEditTransportista(e.target.value)}>
+                  <select className="form-select" value={editTransportista} onChange={(e) => setEditTransportista(Number(e.target.value))}>
                     {CATALOGO_TRANSPORTISTAS.map((t) => (
-                      <option key={t.id} value={t.nombre}>{t.nombre}</option>
+                      <option key={t.id} value={t.id}>{t.nombre}</option>
                     ))}
                   </select>
                 </div>
                 <div className="form-group">
-                  <label className="form-label">FECHA Y HORA PROGRAMADA</label>
-                  <input type="text" required className="form-input" value={editFechaProg} onChange={(e) => setEditFechaProg(e.target.value)} />
+                  <label className="form-label">FECHA PROGRAMADA</label>
+                  <input type="date" required className="form-input" value={editFechaProg} onChange={(e) => setEditFechaProg(e.target.value)} />
                 </div>
               </div>
               <div className="form-group">

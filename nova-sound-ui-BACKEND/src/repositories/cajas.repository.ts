@@ -1,5 +1,6 @@
 import { pool } from '../config/db.js';
 import type { Caja } from '../types/index.js';
+import { registrarAuditoria } from '../utils/auditoria.js';
 
 export class CajasRepository {
   async getAll(): Promise<Caja[]> {
@@ -107,19 +108,15 @@ export class CajasRepository {
       [nuevaCaja.id, 'Apertura de caja', data.id_usuario_creador, `Caja ${nuevaCaja.codigo_caja} creada en estado Abierta`]
     );
 
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        data.id_usuario_creador,
-        'Empaque',
-        `Apertura de caja ${nuevaCaja.codigo_caja}`,
-        'cajas',
-        nuevaCaja.id,
-        JSON.stringify({ codigo_caja: nuevaCaja.codigo_caja, estado: 'Abierta' }),
-        'Preparación de empaque',
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: data.id_usuario_creador,
+      modulo: 'Empaque',
+      accion: `Apertura de caja ${nuevaCaja.codigo_caja}`,
+      entidad: 'cajas',
+      id_registro: nuevaCaja.id,
+      despues: JSON.stringify({ codigo_caja: nuevaCaja.codigo_caja, estado: 'Abierta' }),
+      motivo: 'Preparación de empaque',
+    });
 
     const completa = await this.getById(nuevaCaja.id);
     return {
@@ -150,20 +147,16 @@ export class CajasRepository {
         [id, 'Cierre de caja', idUsuarioCierra, `Caja ${cajaCerrada.codigo_caja} cerrada formalmente`]
       );
 
-      await pool.query(
-        `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [
-          idUsuarioCierra,
-          'Empaque',
-          `Cierre formal de caja ${cajaCerrada.codigo_caja}`,
-          'cajas',
-          id,
-          'Abierta',
-          'Cerrada',
-          'Cierre de empaque terminado',
-        ]
-      );
+      await registrarAuditoria(pool, {
+        id_usuario: idUsuarioCierra,
+        modulo: 'Empaque',
+        accion: `Cierre formal de caja ${cajaCerrada.codigo_caja}`,
+        entidad: 'cajas',
+        id_registro: id,
+        antes: 'Abierta',
+        despues: 'Cerrada',
+        motivo: 'Cierre de empaque terminado',
+      });
     }
 
     return cajaCerrada;
@@ -200,21 +193,17 @@ export class CajasRepository {
       );
 
       // Registrar en bitácora unificada con autorización (BD-15 / RN-12)
-      await client.query(
-        `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo, id_autorizacion)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [
-          idUsuarioAutoriza,
-          'Empaque',
-          `Reapertura autorizada de caja ${cajaReabierta?.codigo_caja || id}`,
-          'cajas',
-          id,
-          'Cerrada',
-          'Abierta',
-          motivo,
-          idSolicitud || null,
-        ]
-      );
+      await registrarAuditoria(client, {
+        id_usuario: idUsuarioAutoriza,
+        modulo: 'Empaque',
+        accion: `Reapertura autorizada de caja ${cajaReabierta?.codigo_caja || id}`,
+        entidad: 'cajas',
+        id_registro: id,
+        antes: 'Cerrada',
+        despues: 'Abierta',
+        motivo: motivo,
+        id_autorizacion: idSolicitud || null,
+      });
 
       await client.query('COMMIT');
       return cajaReabierta;
@@ -235,9 +224,8 @@ export class CajasRepository {
              usr.nombre_completo as empacado_por
       FROM detalle_caja dc
       JOIN unidades u ON dc.id_unidad = u.id
-      JOIN ordenes o ON u.id_orden = o.id
-      JOIN modelos m ON o.id_modelo = m.id
-      JOIN colores col ON o.id_color = col.id
+      JOIN modelos m ON u.id_modelo = m.id
+      JOIN colores col ON u.id_color = col.id
       LEFT JOIN catalogo_estados_calidad ec ON u.id_estado_calidad = ec.id
       JOIN usuarios usr ON dc.id_usuario_asigna = usr.id
       WHERE dc.id_caja = $1 AND dc.activo = TRUE
@@ -286,19 +274,15 @@ export class CajasRepository {
       );
 
       // 4. Registrar en bitácora unificada (RN-12 / BD-15)
-      await client.query(
-        `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_nuevo, motivo)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          idUsuario,
-          'Empaque',
-          `Empaque de unidad ID ${idUnidad} en caja ID ${idCaja}`,
-          'detalle_caja',
-          resDetalle.rows[0].id,
-          JSON.stringify({ id_caja: idCaja, id_unidad: idUnidad }),
-          'Ingreso de unidad liberada a caja',
-        ]
-      );
+      await registrarAuditoria(client, {
+        id_usuario: idUsuario,
+        modulo: 'Empaque',
+        accion: `Empaque de unidad ID ${idUnidad} en caja ID ${idCaja}`,
+        entidad: 'detalle_caja',
+        id_registro: resDetalle.rows[0].id,
+        despues: JSON.stringify({ id_caja: idCaja, id_unidad: idUnidad }),
+        motivo: 'Ingreso de unidad liberada a caja',
+      });
 
       await client.query('COMMIT');
       return resDetalle.rows[0];
@@ -308,6 +292,12 @@ export class CajasRepository {
     } finally {
       client.release();
     }
+  }
+
+  // RN-09: la caja tuvo al menos una reapertura aprobada (bitacora_permisos se llena al autorizarla)
+  async tieneReaperturaAutorizada(idCaja: number): Promise<boolean> {
+    const res = await pool.query('SELECT 1 FROM bitacora_permisos WHERE id_caja = $1 LIMIT 1;', [idCaja]);
+    return res.rows.length > 0;
   }
 
   async retirarUnidad(idCaja: number, idUnidad: number, idUsuario: number, motivo: string) {
@@ -341,20 +331,16 @@ export class CajasRepository {
       );
 
       // 4. Registrar en bitácora unificada (RN-12 / BD-15)
-      await client.query(
-        `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [
-          idUsuario,
-          'Empaque',
-          `Retiro de unidad ID ${idUnidad} de caja ID ${idCaja}`,
-          'detalle_caja',
-          res.rows[0]?.id || idCaja,
-          `id_caja=${idCaja}`,
-          'id_caja=NULL',
-          motivo,
-        ]
-      );
+      await registrarAuditoria(client, {
+        id_usuario: idUsuario,
+        modulo: 'Empaque',
+        accion: `Retiro de unidad ID ${idUnidad} de caja ID ${idCaja}`,
+        entidad: 'detalle_caja',
+        id_registro: res.rows[0]?.id || idCaja,
+        antes: `id_caja=${idCaja}`,
+        despues: 'id_caja=NULL',
+        motivo: motivo,
+      });
 
       await client.query('COMMIT');
       return res.rows[0];

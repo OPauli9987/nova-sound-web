@@ -54,6 +54,7 @@ describe('Pruebas Unitarias de Dictámenes de Calidad y Trazabilidad (UnidadesSe
       }),
       insertInspeccion: vi.fn().mockResolvedValue(55),
       insertDefectoInspeccion: vi.fn().mockResolvedValue(undefined),
+      contarDefectosActivos: vi.fn().mockResolvedValue(1), // B3 / RF-12: el defecto existe en el catálogo
       updateEstadoCalidad: vi.fn().mockResolvedValue(undefined),
       insertHistorial: vi.fn().mockResolvedValue(undefined),
     } as any;

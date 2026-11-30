@@ -29,6 +29,7 @@ describe('Auditoría de Incidentes Críticos como Casos de Prueba (Nova Sound ME
             empaque_a_embarque: 50,
           },
         }),
+        getObjetivoTurno: vi.fn().mockResolvedValue(null), // B6 / RF-06: el turno no tiene objetivo cargado
       } as any;
 
       const service = new CierresTurnoService(mockRepo);
@@ -256,9 +257,11 @@ describe('Auditoría de Incidentes Críticos como Casos de Prueba (Nova Sound ME
       expect(Object.keys(MATRIZ_PERMISOS_ROLES)).toHaveLength(9);
 
       const middleware = requirePermission('TURNO_CERRAR');
+      // Bloque 1: el rol ya no se lee de un header; viene del usuario de la sesión (requireAuth)
       const req = {
-        headers: { 'x-rol-id': String(RolesEnum.OPERADOR) },
+        headers: {},
         body: {},
+        usuario: { id: 1, id_rol: RolesEnum.OPERADOR, nombre_completo: 'Operador', id_linea: 1, id_turno: 1 },
       } as any;
       const res = {
         status: vi.fn().mockReturnThis(),

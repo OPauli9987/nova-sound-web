@@ -1,5 +1,6 @@
 import { pool } from '../config/db.js';
 import type { Unidad } from '../types/index.js';
+import { registrarAuditoria } from '../utils/auditoria.js';
 
 export class UnidadesRepository {
   async findByNumeroSerie(numeroSerie: string): Promise<Unidad | null> {
@@ -11,17 +12,30 @@ export class UnidadesRepository {
              col.nombre_color as color,
              c.nombre_cliente as cliente,
              c.nombre_cliente,
-             o.folio as folio_orden
+             o.id_cliente as id_cliente_orden,
+             o.folio as folio_orden,
+             EXISTS (
+               SELECT 1 FROM detalle_caja dc
+               JOIN embarque_caja ec ON ec.id_caja = dc.id_caja AND ec.fecha_retiro IS NULL
+               JOIN embarque e ON e.id = ec.id_embarque AND e.estado = 'Despachado'
+               WHERE dc.id_unidad = u.id AND dc.activo = TRUE
+             ) as embarcada
       FROM unidades u
       LEFT JOIN catalogo_estados_calidad ec ON u.id_estado_calidad = ec.id
       LEFT JOIN ordenes o ON u.id_orden = o.id
-      LEFT JOIN modelos m ON o.id_modelo = m.id
-      LEFT JOIN colores col ON o.id_color = col.id
+      LEFT JOIN modelos m ON u.id_modelo = m.id
+      LEFT JOIN colores col ON u.id_color = col.id
       LEFT JOIN clientes c ON o.id_cliente = c.id
       WHERE UPPER(u.numero_serie) = UPPER($1);
     `;
     const res = await pool.query(query, [numeroSerie]);
     return res.rows[0] || null;
+  }
+
+  // RF-12: cuántos de los defectos indicados existen y están activos en el catálogo
+  async contarDefectosActivos(ids: number[]): Promise<number> {
+    const res = await pool.query('SELECT COUNT(*)::int AS n FROM catalogo_defectos WHERE id = ANY($1::int[]) AND activo = TRUE', [ids]);
+    return res.rows[0].n;
   }
 
   async updateEstadoCalidad(idUnidad: number, idEstadoCalidad: number): Promise<void> {
@@ -69,20 +83,16 @@ export class UnidadesRepository {
     await pool.query(query, [data.id_unidad, data.id_usuario, data.estado_anterior, data.estado_nuevo, data.motivo]);
 
     // BD-15 / RN-12: Registrar en la bitácora unificada de auditoría
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        data.id_usuario,
-        'Calidad',
-        `Dictamen de calidad: ${data.estado_anterior} -> ${data.estado_nuevo}`,
-        'unidades',
-        data.id_unidad,
-        data.estado_anterior,
-        data.estado_nuevo,
-        data.motivo,
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: data.id_usuario,
+      modulo: 'Calidad',
+      accion: `Dictamen de calidad: ${data.estado_anterior} -> ${data.estado_nuevo}`,
+      entidad: 'unidades',
+      id_registro: data.id_unidad,
+      antes: data.estado_anterior,
+      despues: data.estado_nuevo,
+      motivo: data.motivo,
+    });
   }
 
   // RF-25 / P-42: Trazabilidad 360° por Número de Serie
@@ -100,8 +110,8 @@ export class UnidadesRepository {
              COALESCE(ec.permite_empaque, FALSE) as permite_empaque
       FROM unidades u
       JOIN ordenes o ON u.id_orden = o.id
-      JOIN modelos m ON o.id_modelo = m.id
-      JOIN colores col ON o.id_color = col.id
+      JOIN modelos m ON u.id_modelo = m.id
+      JOIN colores col ON u.id_color = col.id
       JOIN clientes c ON o.id_cliente = c.id
       JOIN lineas l ON u.id_linea = l.id
       JOIN turnos t ON u.id_turno = t.id
@@ -195,8 +205,8 @@ export class UnidadesRepository {
       FROM unidades u
       LEFT JOIN catalogo_estados_calidad ec ON u.id_estado_calidad = ec.id
       LEFT JOIN ordenes o ON u.id_orden = o.id
-      LEFT JOIN modelos m ON o.id_modelo = m.id
-      LEFT JOIN colores col ON o.id_color = col.id
+      LEFT JOIN modelos m ON u.id_modelo = m.id
+      LEFT JOIN colores col ON u.id_color = col.id
       LEFT JOIN clientes c ON o.id_cliente = c.id
       ORDER BY u.id DESC
       LIMIT $1;

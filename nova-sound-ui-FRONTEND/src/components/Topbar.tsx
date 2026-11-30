@@ -42,7 +42,7 @@ export default function Topbar({
   onCloseTab,
   onCerrarSesion,
 }: TopbarProps) {
-  const { modoMantenimiento, mensajeMantenimiento, cambiarLineaSesion, cambiarTurnoSesion, sincronizarAhora } = usePlanta();
+  const { modoMantenimiento, mensajeMantenimiento, sincronizarAhora } = usePlanta();
   const activeItem = items.find((i) => i.id === vistaActual);
   const initials = getInitials(sesion.usuario.nombre_completo);
 
@@ -132,84 +132,26 @@ export default function Topbar({
             flexWrap: 'wrap',
           }}
         >
-          {/* Selector rápido de Línea */}
+          {/* D5: línea y turno de la sesión (se eligen al entrar; para cambiarlos hay que volver a iniciar sesión) */}
           <div
+            title="Se eligen al iniciar sesión"
             style={{
               display: 'flex',
               alignItems: 'center',
-              gap: '3px',
+              gap: '8px',
               backgroundColor: 'var(--bg-surface-elevated)',
-              padding: '3px 5px',
+              padding: '5px 10px',
               borderRadius: '8px',
+              fontSize: '12px',
+              color: 'var(--text-muted)',
             }}
           >
-            <span style={{ color: 'var(--text-muted)', fontSize: '11.5px', fontWeight: 500, padding: '0 4px' }}>
-              Línea
+            <span>
+              Línea <strong style={{ color: 'var(--text-main)' }}>{sesion.linea.nombre_linea}</strong>
             </span>
-            {[1, 2, 3].map((lId) => {
-              const active = sesion.linea.id === lId;
-              return (
-                <button
-                  key={lId}
-                  type="button"
-                  onClick={() => cambiarLineaSesion(lId)}
-                  style={{
-                    backgroundColor: active ? '#ffffff' : 'transparent',
-                    color: active ? 'var(--text-main)' : 'var(--text-muted)',
-                    border: active ? '1px solid var(--border-default)' : '1px solid transparent',
-                    boxShadow: active ? '0 1px 2px rgba(15,23,42,0.06)' : 'none',
-                    padding: '3px 8px',
-                    fontFamily: 'var(--font-sans)',
-                    fontSize: '12px',
-                    fontWeight: active ? 600 : 500,
-                    cursor: 'pointer',
-                    borderRadius: '6px',
-                  }}
-                >
-                  L{lId}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Selector rápido de Turno */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '3px',
-              backgroundColor: 'var(--bg-surface-elevated)',
-              padding: '3px 5px',
-              borderRadius: '8px',
-            }}
-          >
-            <span style={{ color: 'var(--text-muted)', fontSize: '11.5px', fontWeight: 500, padding: '0 4px' }}>
-              Turno
+            <span>
+              Turno <strong style={{ color: 'var(--text-main)' }}>{sesion.turno.nombre_turno}</strong>
             </span>
-            {[1, 2, 3].map((tId) => {
-              const active = sesion.turno.id === tId;
-              return (
-                <button
-                  key={tId}
-                  type="button"
-                  onClick={() => cambiarTurnoSesion(tId)}
-                  style={{
-                    backgroundColor: active ? '#ffffff' : 'transparent',
-                    color: active ? 'var(--text-main)' : 'var(--text-muted)',
-                    border: active ? '1px solid var(--border-default)' : '1px solid transparent',
-                    boxShadow: active ? '0 1px 2px rgba(15,23,42,0.06)' : 'none',
-                    padding: '3px 8px',
-                    fontFamily: 'var(--font-sans)',
-                    fontSize: '12px',
-                    fontWeight: active ? 600 : 500,
-                    cursor: 'pointer',
-                    borderRadius: '6px',
-                  }}
-                >
-                  T{tId}
-                </button>
-              );
-            })}
           </div>
 
           {/* Avatar circular + Operador */}
@@ -255,7 +197,7 @@ export default function Topbar({
             title="Sincronizar colas y registros con PostgreSQL"
           >
             <Icon name="sync" size={14} color="var(--text-muted)" />
-            <span>Sync</span>
+            <span>Sincronizar</span>
           </button>
 
           {/* Botón Cerrar Sesión */}

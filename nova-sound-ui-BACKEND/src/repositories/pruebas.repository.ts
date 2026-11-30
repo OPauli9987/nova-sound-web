@@ -40,14 +40,15 @@ export class PruebasRepository {
     valida_carga: boolean;
     valida_bluetooth: boolean;
     estado_prueba: 'Aprobada' | 'Reprobada';
+    id_prueba_origen?: number | null;
   }): Promise<PruebaFuncional> {
     const query = `
       INSERT INTO prueba_funcional (
         id_orden, id_linea, id_turno, id_usuario,
         valida_encendido, valida_audio, valida_carga, valida_bluetooth,
-        estado_prueba
+        estado_prueba, id_prueba_origen
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       RETURNING *;
     `;
     const values = [
@@ -60,9 +61,51 @@ export class PruebasRepository {
       data.valida_carga,
       data.valida_bluetooth,
       data.estado_prueba,
+      data.id_prueba_origen ?? null,
     ];
     const res = await client.query(query, values);
     return res.rows[0];
+  }
+
+  // RF-33: piezas ensambladas de la orden y unidades distintas ya probadas (primeras pruebas)
+  async avanceOrden(client: any, idOrden: number): Promise<{ ensambladas: number; primeras_pruebas: number }> {
+    const res = await client.query(
+      `SELECT
+         (SELECT COALESCE(SUM(cantidad), 0) FROM ensamble WHERE id_orden = $1)::int AS ensambladas,
+         (SELECT COUNT(*) FROM prueba_funcional WHERE id_orden = $1 AND id_prueba_origen IS NULL)::int AS primeras_pruebas`,
+      [idOrden]
+    );
+    return res.rows[0];
+  }
+
+  // CASO-02: prueba reprobada que se va a repetir (bloqueada hasta terminar la transacción)
+  async buscarPruebaOrigen(client: any, idPrueba: number) {
+    const res = await client.query(
+      `SELECT pf.id, pf.id_orden, pf.estado_prueba,
+              EXISTS (SELECT 1 FROM prueba_funcional r WHERE r.id_prueba_origen = pf.id) AS ya_reprobada
+       FROM prueba_funcional pf
+       WHERE pf.id = $1
+       FOR UPDATE OF pf`,
+      [idPrueba]
+    );
+    return res.rows[0] || null;
+  }
+
+  // CASO-02: reprobadas de la orden que todavía no tienen re-prueba
+  async getReprobadasPendientes(idOrden: number) {
+    const res = await pool.query(
+      `SELECT pf.id, pf.fecha_hora, pf.valida_encendido, pf.valida_audio, pf.valida_carga, pf.valida_bluetooth,
+              cd.descripcion AS defecto
+       FROM prueba_funcional pf
+       LEFT JOIN prueba_defectos pd ON pd.id_prueba = pf.id
+       LEFT JOIN catalogo_defectos cd ON cd.id = pd.id_defecto
+       WHERE pf.id_orden = $1
+         AND pf.estado_prueba = 'Reprobada'
+         AND NOT EXISTS (SELECT 1 FROM prueba_funcional r WHERE r.id_prueba_origen = pf.id)
+       ORDER BY pf.id ASC`,
+      [idOrden]
+    );
+    return res.rows;
   }
 
   // BD-05 / RF-11: Tabla prueba_defectos con FK al catálogo
@@ -94,12 +137,14 @@ export class PruebasRepository {
     id_turno: number;
     numero_serie: string;
     id_estado_calidad?: number | null;
+    id_modelo: number;
+    id_color: number;
   }): Promise<Unidad> {
     const query = `
       INSERT INTO unidades (
-        id_prueba, id_orden, id_linea, id_turno, numero_serie, id_estado_calidad, id_caja
+        id_prueba, id_orden, id_linea, id_turno, numero_serie, id_estado_calidad, id_caja, id_modelo, id_color
       )
-      VALUES ($1, $2, $3, $4, $5, $6, NULL)
+      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
       RETURNING *;
     `;
     const res = await client.query(query, [
@@ -109,6 +154,8 @@ export class PruebasRepository {
       data.id_turno,
       data.numero_serie,
       data.id_estado_calidad ?? null,
+      data.id_modelo,
+      data.id_color,
     ]);
     return res.rows[0];
   }

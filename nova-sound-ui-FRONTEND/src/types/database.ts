@@ -29,11 +29,13 @@ export interface Modelo {
   nombre_modelo: string; // 'NS-MINI', 'NS-SPORT', 'NS-PRO', 'NS-MAX'
   capacidad_caja: number; // 12, 8, 6, 4
   descripcion?: string;
+  activo?: boolean;
 }
 
 export interface Color {
   id: number;
   nombre_color: string; // 'Negro', 'Blanco', 'Rojo', 'Azul', 'Verde'
+  activo?: boolean;
 }
 
 export interface Cliente {
@@ -86,6 +88,7 @@ export interface CatalogoDefecto {
   categoria: 'Apariencia' | 'Funcional' | 'Identificación' | 'Empaque' | string;
   descripcion: string;
   severidad?: 'Menor' | 'Mayor' | 'Crítico';
+  activo?: boolean;
 }
 
 export interface ParametroSistema {
@@ -141,6 +144,16 @@ export interface Orden {
   fecha_asignacion: string | null;
   piezas_ensambladas?: number;
   piezas_aprobadas?: number;
+  // RF-03: avance por etapa y faltantes (B6)
+  piezas_probadas?: number;
+  piezas_empacadas?: number;
+  piezas_embarcadas?: number;
+  piezas_scrap?: number;
+  faltante_orden?: number;
+  faltante_pedido?: number | null;
+  ordenes_en_pedido?: number;
+  folio_pedido?: string | null;
+  cantidad_solicitada_pedido?: number | null;
 }
 
 // 5. ENSAMBLE (F-03, P-11..P-14)
@@ -303,8 +316,13 @@ export interface CierreTurno {
   piezas_empacadas: number;
   piezas_embarcadas: number;
   diferencia_balance: number; // Incident A: piezas ensambladas - piezas embarcadas/empacadas
-  objetivo_turno: number;
-  cumplimiento_pct: number;
+  // INC-A: dónde quedó la diferencia (B5)
+  piezas_reprobadas_pendientes?: number;
+  piezas_pendientes_calidad?: number;
+  piezas_liberadas_sin_empacar?: number;
+  piezas_empacadas_sin_embarcar?: number;
+  objetivo_turno: number | null; // RF-29: objetivo real del turno (null si no se cargó)
+  cumplimiento_pct: number | null; // liberadas ÷ objetivo
   estado: 'Cerrado' | 'En Corrección' | 'Auditado';
   observaciones?: string;
   fecha_cierre: string;
@@ -324,6 +342,9 @@ export interface SolicitudAutorizacion {
   fecha_solicitud: string;
   fecha_resolucion?: string | null;
   comentarios_resolucion?: string | null;
+  valores_corregidos?: Record<string, number> | null; // RF-08: cifras corregidas del cierre (B5)
+  cambio_antes?: Record<string, unknown> | null; // RF-30: lo que había antes de aplicar la autorización (B7)
+  cambio_despues?: Record<string, unknown> | null;
 }
 
 // 11. SESIÓN OPERATIVA
@@ -331,4 +352,8 @@ export interface SesionOperativa {
   usuario: Usuario;
   linea: Linea;
   turno: Turno;
+  /** Token firmado por el backend (Authorization: Bearer). No existe en modo demostración. */
+  token?: string;
+  /** Vencimiento del token en milisegundos (epoch). */
+  expiraEn?: number;
 }

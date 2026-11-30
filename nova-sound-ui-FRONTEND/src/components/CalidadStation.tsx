@@ -8,7 +8,8 @@ export default function CalidadStation() {
 
   const [numeroSerie, setNumeroSerie] = useState<string>(unidades[0]?.numero_serie || '');
   const [estadoResultadoId, setEstadoResultadoId] = useState<number>(EstadosCalidadEnum.APROBADA);
-  const [defectoId, setDefectoId] = useState<number>(1);
+  // RF-12: un dictamen puede registrar varios defectos
+  const [defectoIds, setDefectoIds] = useState<number[]>([]);
   const [comentarios, setComentarios] = useState<string>('');
   const [checkEncendido, setCheckEncendido] = useState<boolean>(true);
   const [checkAudio, setCheckAudio] = useState<boolean>(true);
@@ -18,7 +19,7 @@ export default function CalidadStation() {
 
   const reiniciarFormulario = () => {
     setEstadoResultadoId(EstadosCalidadEnum.APROBADA);
-    setDefectoId(1);
+    setDefectoIds([]);
     setComentarios('');
     setCheckEncendido(true);
     setCheckAudio(true);
@@ -40,16 +41,17 @@ export default function CalidadStation() {
       setMensaje({ tipo: 'err', texto: 'Ingrese un número de serie válido' });
       return;
     }
-    const res = await dictaminarCalidad(
-      numeroSerie.trim(),
-      estadoResultadoId,
-      estadoResultadoId === EstadosCalidadEnum.APROBADA ? undefined : defectoId,
-      comentarios
-    );
+    const esAprobada = estadoResultadoId === EstadosCalidadEnum.APROBADA;
+    if (!esAprobada && defectoIds.length === 0) {
+      setMensaje({ tipo: 'err', texto: 'Seleccione al menos un defecto para este dictamen.' });
+      return;
+    }
+    const res = await dictaminarCalidad(numeroSerie.trim(), estadoResultadoId, esAprobada ? undefined : defectoIds, comentarios);
 
     if (res.ok) {
       setMensaje({ tipo: 'ok', texto: `Dictamen registrado para unidad ${numeroSerie.trim()}` });
       setComentarios('');
+      setDefectoIds([]);
     } else {
       setMensaje({ tipo: 'err', texto: res.error || 'Error al procesar dictamen' });
     }
@@ -99,7 +101,7 @@ export default function CalidadStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -177,7 +179,7 @@ export default function CalidadStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">TERMINAL DE DICTAMEN DE INSPECCIÓN (P-16, F-05, F-06)</span>
-              <span className="badge badge-accent">INSPECTOR_STATION</span>
+              <span className="badge badge-accent">ESTACIÓN DE INSPECCIÓN</span>
             </div>
             <div className="panel-body">
               <form onSubmit={handleDictaminar} style={{ display: 'flex', flexDirection: 'column', gap: '1.2rem' }}>
@@ -309,18 +311,25 @@ export default function CalidadStation() {
                 {/* DEFECTO SI NO ES APROBADA */}
                 {estadoResultadoId !== EstadosCalidadEnum.APROBADA && (
                   <div className="form-group" style={{ background: 'rgba(239, 68, 68, 0.06)', padding: '0.8rem', border: '1px solid var(--border-default)' }}>
-                    <label className="form-label">DEFECTO DETECTADO (CATÁLOGO OFICIAL CON SEVERIDAD)</label>
-                    <select
-                      className="form-select"
-                      value={defectoId}
-                      onChange={(e) => setDefectoId(Number(e.target.value))}
-                    >
+                    <label className="form-label">
+                      DEFECTOS DETECTADOS (CATÁLOGO OFICIAL CON SEVERIDAD) · {defectoIds.length} seleccionado(s)
+                    </label>
+                    <div style={{ maxHeight: '12rem', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
                       {CATALOGO_DEFECTOS_OFICIALES.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          [{d.categoria.toUpperCase()}] {d.descripcion} ({d.severidad})
-                        </option>
+                        <label key={d.id} style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start', fontSize: '0.78rem', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={defectoIds.includes(d.id)}
+                            onChange={(e) =>
+                              setDefectoIds((prev) => (e.target.checked ? [...prev, d.id] : prev.filter((x) => x !== d.id)))
+                            }
+                          />
+                          <span>
+                            [{d.categoria.toUpperCase()}] {d.descripcion} ({d.severidad})
+                          </span>
+                        </label>
                       ))}
-                    </select>
+                    </div>
                   </div>
                 )}
 
@@ -356,7 +365,7 @@ export default function CalidadStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">TRAZABILIDAD DE DICTÁMENES ({numeroSerie || 'SELECCIONAR'})</span>
-              <span className="badge badge-accent">HISTORIAL_AUDIT</span>
+              <span className="badge badge-accent">HISTORIAL DE AUDITORÍA</span>
             </div>
             <div className="panel-body">
               {inspeccionesCalidad.filter((i) => i.numero_serie === numeroSerie).length === 0 ? (
@@ -415,7 +424,7 @@ export default function CalidadStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">REGISTRO GENERAL DE INSPECCIONES EN PLANTA</span>
-            <span className="badge badge-accent">SSOT_CALIDAD</span>
+            <span className="badge badge-accent">DATOS DE CALIDAD</span>
           </div>
           <div className="panel-body" style={{ padding: 0 }}>
             <div className="table-container">

@@ -1,5 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { usePlanta } from '../context/PlantaContext';
+import { descargarArchivo, turnosApi, type MetricasTurno } from '../services/apiClient';
+import { etiquetaCampo } from '../utils/formatoAuditoria';
+
+// RF-08: cifras del cierre que el líder puede corregir
+const CAMPOS_CORRECCION: Array<{ campo: string; etiqueta: string }> = [
+  { campo: 'piezas_ensambladas', etiqueta: 'Ensambladas' },
+  { campo: 'piezas_probadas', etiqueta: 'Probadas' },
+  { campo: 'piezas_liberadas', etiqueta: 'Liberadas' },
+  { campo: 'piezas_empacadas', etiqueta: 'Empacadas' },
+  { campo: 'piezas_embarcadas', etiqueta: 'Embarcadas' },
+  { campo: 'piezas_scrap', etiqueta: 'Scrap' },
+];
 
 export default function TurnosStation() {
   const {
@@ -17,24 +29,40 @@ export default function TurnosStation() {
     tienePermiso,
   } = usePlanta();
   const puedeCerrarTurno = tienePermiso('TURNO_CERRAR');
+  // RN-09 / RN-11: cada tipo lo autoriza solo su rol, y nadie resuelve su propia solicitud
+  const puedeResolver = (sol: { tipo: string; id_usuario_solicita: number }) =>
+    sol.id_usuario_solicita !== sesion.usuario.id &&
+    (sol.tipo === 'CORRECCION_CIERRE_TURNO'
+      ? tienePermiso('TURNO_AUTORIZAR_CORRECCION')
+      : tienePermiso('EMPAQUE_AUTORIZAR_REAPERTURA'));
 
   const [observacionesCierre, setObservacionesCierre] = useState<string>('');
   const [modalCorreccion, setModalCorreccion] = useState<boolean>(false);
   const [cierreSeleccionadoId, setCierreSeleccionadoId] = useState<number>(cierresTurno[0]?.id || 1);
   const [motivoCorreccion, setMotivoCorreccion] = useState<string>('');
+  const [valoresCorreccion, setValoresCorreccion] = useState<Record<string, string>>({});
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
 
-  // Métricas del turno activo en vivo
-  const piezasEnsambladas = conteosEnsamble
-    .filter((c) => c.id_linea === sesion.linea.id && c.id_turno === sesion.turno.id)
-    .reduce((sum, c) => sum + c.cantidad, 0);
+  // RF-06 / INC-A: métricas del turno activo calculadas en el backend (mismas reglas que el cierre);
+  // se vuelven a pedir cuando cambia la operación cargada en pantalla
+  const [metricas, setMetricas] = useState<MetricasTurno | null>(null);
+  useEffect(() => {
+    let vigente = true;
+    turnosApi.getMetricas(new Date().toISOString().split('T')[0], sesion.turno.id, sesion.linea.id).then((res) => {
+      if (vigente && res.ok) setMetricas(res.data);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [sesion.turno.id, sesion.linea.id, conteosEnsamble, pruebasFuncionales, unidades, detallesCajas, embarques, cierresTurno]);
 
-  const piezasProbadas = pruebasFuncionales.filter((p) => p.id_linea === sesion.linea.id && p.id_turno === sesion.turno.id).length;
-  const piezasLiberadas = unidades.filter((u) => u.id_linea === sesion.linea.id && u.id_turno === sesion.turno.id && u.id_estado_calidad === 1).length;
-  const piezasRetrabajo = unidades.filter((u) => u.id_linea === sesion.linea.id && u.id_turno === sesion.turno.id && u.id_estado_calidad === 2).length;
-  const piezasRetencion = unidades.filter((u) => u.id_linea === sesion.linea.id && u.id_turno === sesion.turno.id && u.id_estado_calidad === 3).length;
-  const piezasEmpacadas = detallesCajas.filter((d) => !d.retirada).length;
-  const piezasEmbarcadas = embarques.filter((e) => e.estado === 'Despachado').reduce((sum, e) => sum + (e.total_piezas || 0), 0);
+  const piezasEnsambladas = metricas?.piezas_ensambladas ?? 0;
+  const piezasProbadas = metricas?.piezas_probadas ?? 0;
+  const piezasLiberadas = metricas?.piezas_liberadas ?? 0;
+  const piezasRetrabajo = metricas?.piezas_retrabajo ?? 0;
+  const piezasRetencion = metricas?.piezas_retencion ?? 0;
+  const piezasEmpacadas = metricas?.piezas_empacadas ?? 0;
+  const piezasEmbarcadas = metricas?.piezas_embarcadas ?? 0;
 
   // INCIDENTE A: Balance y diferencias por etapa
   const diferenciaEnsamblePrueba = piezasEnsambladas - piezasProbadas;
@@ -56,31 +84,41 @@ export default function TurnosStation() {
   };
 
   const handleSolicitarCorreccion = async () => {
-    const res = await solicitarCorreccionCierre(cierreSeleccionadoId, motivoCorreccion);
+    const valores: Record<string, number> = {};
+    for (const { campo, etiqueta } of CAMPOS_CORRECCION) {
+      const texto = (valoresCorreccion[campo] ?? '').trim();
+      if (texto === '') continue;
+      const n = Number(texto);
+      if (!Number.isInteger(n) || n < 0) {
+        setMensaje({ tipo: 'err', texto: `El valor corregido de ${etiqueta} debe ser un número entero mayor o igual a 0.` });
+        return;
+      }
+      valores[campo] = n;
+    }
+    const res = await solicitarCorreccionCierre(cierreSeleccionadoId, motivoCorreccion, valores);
     if (res.ok) {
       setMensaje({ tipo: 'ok', texto: `Solicitud de corrección enviada a Gerencia de Producción` });
       setModalCorreccion(false);
       setMotivoCorreccion('');
+      setValoresCorreccion({});
     } else {
       setMensaje({ tipo: 'err', texto: res.error || 'Error al enviar solicitud' });
     }
   };
 
-  const exportarCierresCsv = () => {
-    const headers = 'id,fecha,linea,turno,lider,ensambladas,probadas,liberadas,empacadas,embarcadas,diferencia,objetivo,cumplimiento\n';
-    const rows = cierresTurno
-      .map(
-        (c) =>
-          `${c.id},${c.fecha},${c.linea_nombre},${c.turno_nombre},${c.lider_nombre},${c.piezas_ensambladas},${c.piezas_probadas},${c.piezas_aprobadas_calidad},${c.piezas_empacadas},${c.piezas_embarcadas},${c.diferencia_balance},${c.objetivo_turno},${c.cumplimiento_pct}%`
-      )
-      .join('\n');
-
-    const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+  // RF-29 / INC-D: se descarga el CSV que genera el backend (objetivo y cumplimiento reales)
+  const exportarCierresCsv = async () => {
+    const res = await descargarArchivo('/turnos/cierres/exportar');
+    if (!res.ok) {
+      setMensaje({ tipo: 'err', texto: res.error || 'No se pudo exportar el reporte de cierres' });
+      return;
+    }
+    const url = URL.createObjectURL(res.data);
     const a = document.createElement('a');
     a.href = url;
     a.download = `Cierres_Turno_Nova_Sound_${new Date().toISOString().substring(0, 10)}.csv`;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -98,7 +136,7 @@ export default function TurnosStation() {
           </div>
         </div>
         <div className="station-header-right">
-          <button onClick={exportarCierresCsv} className="btn btn-carbon">
+          <button onClick={() => void exportarCierresCsv()} className="btn btn-carbon">
             EXPORTAR REPORTES CSV
           </button>
         </div>
@@ -117,7 +155,7 @@ export default function TurnosStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -184,10 +222,16 @@ export default function TurnosStation() {
                     Turno: <strong>{sesion.turno.nombre_turno} ({sesion.turno.hora_inicio} - {sesion.turno.hora_fin})</strong>
                   </div>
                   <div>
-                    Objetivo Nominal: <strong>100 unidades</strong>
+                    Objetivo del turno: <strong>{metricas?.objetivo ?? 'sin objetivo cargado'}</strong>
                   </div>
                   <div>
-                    Cumplimiento Real: <strong style={{ color: 'var(--carbon-900)' }}>{Math.round((piezasEnsambladas / 100) * 100)}%</strong>
+                    Cumplimiento (liberadas ÷ objetivo):{' '}
+                    <strong style={{ color: 'var(--carbon-900)' }}>{metricas?.cumplimiento_pct == null ? '—' : `${metricas.cumplimiento_pct}%`}</strong>
+                  </div>
+                  <div style={{ gridColumn: '1 / -1', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                    Dónde está la diferencia (INC-A): reprobadas sin re-prueba {metricas?.piezas_reprobadas_pendientes ?? 0} · pendientes de Calidad{' '}
+                    {metricas?.piezas_pendientes_calidad ?? 0} · retrabajo {piezasRetrabajo} · retención {piezasRetencion} · scrap {metricas?.piezas_scrap ?? 0} ·
+                    liberadas sin empacar {metricas?.piezas_liberadas_sin_empacar ?? 0} · empacadas sin embarcar {metricas?.piezas_empacadas_sin_embarcar ?? 0}
                   </div>
                 </div>
 
@@ -213,7 +257,7 @@ export default function TurnosStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">BANDEJA DE AUTORIZACIONES ({solicitudesAutorizacion.length})</span>
-              <span className="badge badge-accent">SUPERVISIÓN_ALMACÉN</span>
+              <span className="badge badge-accent">SUPERVISIÓN</span>
             </div>
             <div className="panel-body">
               {solicitudesAutorizacion.length === 0 ? (
@@ -260,8 +304,32 @@ export default function TurnosStation() {
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-main)', fontStyle: 'italic', marginBottom: '0.5rem' }}>
                         "{sol.motivo}"
                       </div>
+                      {sol.valores_corregidos && (
+                        <div style={{ fontSize: '0.72rem', fontFamily: 'var(--font-mono)', marginBottom: '0.5rem' }}>
+                          Valores corregidos:{' '}
+                          {Object.entries(sol.valores_corregidos)
+                            .map(([campo, valor]) => `${CAMPOS_CORRECCION.find((c) => c.campo === campo)?.etiqueta ?? campo} = ${valor}`)
+                            .join(' · ')}
+                        </div>
+                      )}
 
-                      {sol.estado === 'PENDIENTE' && (
+                      {/* RF-30: quién resolvió y qué cambió con la autorización */}
+                      {sol.estado !== 'PENDIENTE' && (
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
+                          Resolvió: <strong>{sol.usuario_autoriza_nombre ?? '—'}</strong> | {sol.fecha_resolucion ?? '—'}
+                          {sol.comentarios_resolucion ? ` | "${sol.comentarios_resolucion}"` : ''}
+                        </div>
+                      )}
+                      {sol.cambio_antes && sol.cambio_despues && (
+                        <div style={{ fontSize: '0.72rem', fontFamily: 'var(--font-mono)', marginBottom: '0.5rem' }}>
+                          Cambio aplicado:{' '}
+                          {Object.keys(sol.cambio_despues)
+                            .filter((k) => JSON.stringify(sol.cambio_antes?.[k]) !== JSON.stringify(sol.cambio_despues?.[k]))
+                            .map((k) => `${etiquetaCampo(k)}: ${String(sol.cambio_antes?.[k] ?? '—')} → ${String(sol.cambio_despues?.[k] ?? '—')}`)
+                            .join(' · ') || 'sin diferencias'}
+                        </div>
+                      )}
+                      {sol.estado === 'PENDIENTE' && puedeResolver(sol) && (
                         <div style={{ display: 'flex', gap: '0.5rem' }}>
                           <button
                             type="button"
@@ -293,9 +361,11 @@ export default function TurnosStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">HISTÓRICO DE CIERRES FORMALES DE TURNO (RNF-08)</span>
-            <button onClick={() => setModalCorreccion(true)} className="btn btn-outline" style={{ height: '1.9rem', fontSize: '0.65rem' }}>
-              SOLICITAR CORRECCIÓN DE CIERRE
-            </button>
+            {puedeCerrarTurno && (
+              <button onClick={() => setModalCorreccion(true)} className="btn btn-outline" style={{ height: '1.9rem', fontSize: '0.65rem' }}>
+                SOLICITAR CORRECCIÓN DE CIERRE
+              </button>
+            )}
           </div>
           <div className="panel-body" style={{ padding: 0 }}>
             <div className="table-container">
@@ -311,6 +381,7 @@ export default function TurnosStation() {
                     <th>EMPACADAS</th>
                     <th>EMBARCADAS</th>
                     <th>DIFERENCIA</th>
+                    <th>DÓNDE ESTÁ LA DIFERENCIA (INC-A)</th>
                     <th>CUMPLIMIENTO</th>
                     <th>ESTADO</th>
                   </tr>
@@ -331,8 +402,17 @@ export default function TurnosStation() {
                       <td style={{ fontFamily: 'var(--font-mono)', color: c.diferencia_balance === 0 ? 'var(--ok)' : 'var(--warn)' }}>
                         {c.diferencia_balance} pzas
                       </td>
+                      <td style={{ fontSize: '0.7rem', lineHeight: 1.4 }}>
+                        Reprobadas sin re-prueba: {c.piezas_reprobadas_pendientes ?? 0}
+                        <br />
+                        Pendientes de Calidad: {c.piezas_pendientes_calidad ?? 0} · Retrabajo: {c.piezas_retrabajo} · Retención: {c.piezas_retencion} · Scrap: {c.piezas_scrap}
+                        <br />
+                        Liberadas sin empacar: {c.piezas_liberadas_sin_empacar ?? 0} · Empacadas sin embarcar: {c.piezas_empacadas_sin_embarcar ?? 0}
+                      </td>
                       <td>
-                        <span style={{ fontWeight: 800, color: 'var(--carbon-900)' }}>{c.cumplimiento_pct}%</span>
+                        <span style={{ fontWeight: 800, color: 'var(--carbon-900)' }}>
+                          {c.cumplimiento_pct === null ? 'Sin objetivo' : `${c.cumplimiento_pct}%`}
+                        </span>
                       </td>
                       <td>
                         <span className="badge badge-ok">{c.estado}</span>
@@ -366,6 +446,31 @@ export default function TurnosStation() {
                   </option>
                 ))}
               </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: '1rem' }}>
+              <label className="form-label">VALORES CORREGIDOS (DEJE VACÍO LO QUE NO CAMBIA)</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem' }}>
+                {CAMPOS_CORRECCION.map(({ campo, etiqueta }) => {
+                  const actual = cierresTurno.find((c) => c.id === cierreSeleccionadoId);
+                  const valorActual =
+                    campo === 'piezas_liberadas'
+                      ? actual?.piezas_aprobadas_calidad
+                      : (actual as unknown as Record<string, number> | undefined)?.[campo];
+                  return (
+                    <label key={campo} style={{ fontSize: '0.7rem', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                      {etiqueta} (actual: {valorActual ?? '--'})
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        className="form-input"
+                        value={valoresCorreccion[campo] ?? ''}
+                        onChange={(e) => setValoresCorreccion((prev) => ({ ...prev, [campo]: e.target.value }))}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
             </div>
             <div className="form-group" style={{ marginBottom: '1rem' }}>
               <label className="form-label">MOTIVO DEL AJUSTE</label>

@@ -1,13 +1,14 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { UnidadesService } from '../services/unidades.service.js';
+import { actorId } from '../middlewares/auth.middleware.js';
+import { responderError } from '../utils/errores.js';
 
 const service = new UnidadesService();
 
 const dictamenSchema = z.object({
   numero_serie: z.string().min(1, 'El número de serie es obligatorio'),
   id_estado_calidad: z.number().int().min(1).max(4),
-  id_usuario: z.number().int().positive().optional().default(1),
   id_defectos: z.array(z.number().int()).optional(),
   comentarios: z.string().optional(),
   pruebas: z
@@ -30,15 +31,15 @@ export class UnidadesController {
         return res.status(400).json({ error: parsed.error.issues[0].message });
       }
 
-      const resultado = await service.dictaminarCalidad(parsed.data);
+      // RF-12: el inspector es quien tiene la sesión
+      const resultado = await service.dictaminarCalidad({ ...parsed.data, id_usuario: actorId(req) });
       res.json({
         ok: true,
         mensaje: `Dictamen registrado formalmente para la unidad ${resultado.numero_serie}.`,
         data: resultado,
       });
     } catch (err: any) {
-      const status = err.statusCode || 500;
-      res.status(status).json({ error: err.message });
+      responderError(res, err);
     }
   }
 
@@ -49,8 +50,7 @@ export class UnidadesController {
       const data = await service.getTrazabilidad(numero_serie);
       res.json(data);
     } catch (err: any) {
-      const status = err.statusCode || 500;
-      res.status(status).json({ error: err.message });
+      responderError(res, err);
     }
   }
 
@@ -60,7 +60,7 @@ export class UnidadesController {
       const data = await service.getRecientes(limit);
       res.json(data);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      responderError(res, err);
     }
   }
 
@@ -70,7 +70,7 @@ export class UnidadesController {
       const data = await service.getInspecciones(limit);
       res.json(data);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      responderError(res, err);
     }
   }
 
@@ -80,7 +80,7 @@ export class UnidadesController {
       const data = await service.getHistorial(limit);
       res.json(data);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      responderError(res, err);
     }
   }
 }

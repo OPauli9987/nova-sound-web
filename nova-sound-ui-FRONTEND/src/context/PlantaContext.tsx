@@ -46,7 +46,9 @@ import {
   type ApiRow,
   authApi,
   healthApi,
-  setApiAuthHeaders,
+  catalogosApi,
+  setApiToken,
+  onSesionInvalida,
   ordenesApi,
   ensambleApi,
   pruebasApi,
@@ -57,14 +59,28 @@ import {
   autorizacionesApi,
   adminApi,
 } from '../services/apiClient';
+import type { FilaRechazada } from '../services/apiClient';
 
-const SESSION_STORAGE_KEY = 'nova_sound_session_v2';
+const SESSION_STORAGE_KEY = 'nova_sound_session_v3';
+// DOC-05: cierre de sesión por inactividad
+const INACTIVIDAD_MAX_MS = 30 * 60 * 1000;
+
+/** Lee el vencimiento (exp) del token firmado; si no se puede, asume 8 h. */
+function vencimientoToken(token: string): number {
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    if (payload?.exp) return Number(payload.exp) * 1000;
+  } catch {
+    /* ignore */
+  }
+  return Date.now() + 8 * 60 * 60 * 1000;
+}
 
 // Matriz canónica de permisos por rol (alineada con auth.middleware.ts / BD-14 / RN-14)
 export const PERMISOS_POR_ROL: Record<number, string[]> = {
   [RolesEnum.OPERADOR]: ['ENSAMBLE_REGISTRAR', 'PRUEBA_EVALUAR'],
   [RolesEnum.LIDER_LINEA]: ['ENSAMBLE_REGISTRAR', 'PRUEBA_EVALUAR', 'TURNO_CERRAR', 'REPORTES_CONSULTAR'],
-  [RolesEnum.INSPECTOR_CALIDAD]: ['PRUEBA_EVALUAR', 'CALIDAD_DICTAMINAR', 'REPORTES_CONSULTAR'],
+  [RolesEnum.INSPECTOR_CALIDAD]: ['CALIDAD_DICTAMINAR', 'REPORTES_CONSULTAR'], // D4: solo dictamina
   [RolesEnum.ALMACEN_EMPAQUE]: ['EMPAQUE_OPERAR', 'EMPAQUE_SOLICITAR_REAPERTURA', 'EMBARQUE_OPERAR'],
   [RolesEnum.SUPERVISOR_ALMACEN]: [
     'EMPAQUE_OPERAR',
@@ -73,12 +89,8 @@ export const PERMISOS_POR_ROL: Record<number, string[]> = {
     'EMBARQUE_OPERAR',
     'REPORTES_CONSULTAR',
   ],
-  [RolesEnum.SUBGERENTE_PRODUCCION]: [
-    'ORDENES_GESTIONAR',
-    'TURNO_CERRAR',
-    'TURNO_AUTORIZAR_CORRECCION',
-    'REPORTES_CONSULTAR',
-  ],
+  // D3: el Subgerente no consolida cierres; solo autoriza correcciones
+  [RolesEnum.SUBGERENTE_PRODUCCION]: ['ORDENES_GESTIONAR', 'TURNO_AUTORIZAR_CORRECCION', 'REPORTES_CONSULTAR'],
   [RolesEnum.GERENTE_PRODUCCION]: ['ORDENES_GESTIONAR', 'TURNO_AUTORIZAR_CORRECCION', 'REPORTES_CONSULTAR'],
   [RolesEnum.GERENTE_PLANTA]: ['REPORTES_CONSULTAR'],
   [RolesEnum.ADMINISTRADOR]: ['SISTEMAS_ADMIN', 'REPORTES_CONSULTAR'],
@@ -113,7 +125,22 @@ export const NOMBRES_ROLES: Record<number, string> = {
 
 // ==============================================================================
 // 2. CATÁLOGOS BASE PRECARGADOS
+// RF-32 (B6): al iniciar sesión se reemplazan con los de la API (solo los activos se ofrecen en capturas)
 // ==============================================================================
+function reemplazarLista<T>(destino: T[], filas: T[]) {
+  destino.splice(0, destino.length, ...filas);
+}
+
+// RF-30: los valores de bitácora vienen como texto JSON (o texto simple)
+function leerJsonSeguro(valor: unknown): Record<string, unknown> | null {
+  if (typeof valor !== 'string') return (valor as Record<string, unknown>) ?? null;
+  try {
+    const v = JSON.parse(valor);
+    return v && typeof v === 'object' ? v : { valor: v };
+  } catch {
+    return { valor };
+  }
+}
 export const CATALOGO_MODELOS: Modelo[] = [
   { id: 1, nombre_modelo: 'NS-MINI', capacidad_caja: 12, descripcion: 'Altavoz portátil compacto (12 pzas/caja)' },
   { id: 2, nombre_modelo: 'NS-SPORT', capacidad_caja: 8, descripcion: 'Altavoz sumergible deportivo (8 pzas/caja)' },
@@ -145,7 +172,6 @@ export const CATALOGO_LINEAS: Linea[] = [
 export const CATALOGO_TURNOS: Turno[] = [
   { id: 1, nombre_turno: 'Mañana', hora_inicio: '06:00', hora_fin: '14:00' },
   { id: 2, nombre_turno: 'Tarde', hora_inicio: '14:00', hora_fin: '22:00' },
-  { id: 3, nombre_turno: 'Noche', hora_inicio: '22:00', hora_fin: '06:00' },
 ];
 
 export const CATALOGO_TRANSPORTISTAS: Transportista[] = [
@@ -201,10 +227,10 @@ export interface PlantaContextType {
   consultarTrazabilidadRemota: (numeroSerie: string) => Promise<ReturnType<PlantaContextType['buscarTrazabilidad']>>;
   tienePermiso: (codigoPermiso: string) => boolean;
   iniciarSesion: (login: string, contrasena: string, idLinea?: number, idTurno?: number) => Promise<{ ok: boolean; error?: string }>;
-  cerrarSesion: () => void;
+  cerrarSesion: (aviso?: string) => void;
+  /** Motivo del último cierre de sesión automático (inactividad o sesión vencida), para mostrarlo en el login */
+  avisoSesion: string | null;
   cambiarUsuarioSimulado: (idRol: number) => void;
-  cambiarLineaSesion: (idLinea: number) => void;
-  cambiarTurnoSesion: (idTurno: number) => void;
 
   // Órdenes de Producción (P-40)
   ordenes: Orden[];
@@ -227,10 +253,15 @@ export interface PlantaContextType {
       cantidad: number;
       fecha_compromiso: string;
       id_linea_asignada?: number | null;
+      motivo: string;
     }
   ) => Promise<{ ok: boolean; error?: string }>;
-  importarOrdenesCsv: (textoCsv: string) => Promise<{ ok: boolean; importadas: number; error?: string }>;
-  asignarLineaOrden: (idOrden: number, idLinea: number) => Promise<{ ok: boolean; error?: string }>;
+  cancelarOrden: (idOrden: number, motivo: string) => Promise<{ ok: boolean; error?: string }>;
+  cancelarEmbarque: (idEmbarque: number, motivo: string) => Promise<{ ok: boolean; error?: string }>;
+  importarOrdenesCsv: (
+    textoCsv: string
+  ) => Promise<{ ok: boolean; importadas: number; rechazadas: FilaRechazada[]; error?: string }>;
+  asignarLineaOrden: (idOrden: number, idLinea: number, motivo?: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Ensamble (F-03, P-11..P-15)
   conteosEnsamble: ConteoEnsamble[];
@@ -243,7 +274,8 @@ export interface PlantaContextType {
   evaluarPruebaFuncional: (
     idOrden: number,
     checks: { encendido: boolean; audio: boolean; carga: boolean; bluetooth: boolean },
-    idDefectoFalla?: number
+    idDefectoFalla?: number,
+    idPruebaOrigen?: number
   ) => Promise<{ ok: boolean; serieGenerada?: string; error?: string }>;
 
   // Calidad (F-05, F-06, P-16..P-20)
@@ -253,7 +285,7 @@ export interface PlantaContextType {
   dictaminarCalidad: (
     numeroSerie: string,
     idEstadoCalidad: number,
-    idDefecto?: number,
+    idDefectos?: number[],
     comentarios?: string
   ) => Promise<{ ok: boolean; error?: string }>;
 
@@ -279,8 +311,16 @@ export interface PlantaContextType {
     observaciones?: string
   ) => Promise<{ ok: boolean; embarque?: Embarque; error?: string }>;
   asignarCajaEmbarque: (idEmbarque: number, idCaja: number) => Promise<{ ok: boolean; error?: string }>;
-  retirarCajaEmbarque: (idEmbarque: number, idCaja: number) => Promise<{ ok: boolean; error?: string }>;
+  retirarCajaEmbarque: (idEmbarque: number, idCaja: number, motivo: string) => Promise<{ ok: boolean; error?: string }>;
+  actualizarEmbarque: (
+    idEmbarque: number,
+    cambios: { id_transportista?: number; fecha_programada?: string; observaciones?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
   despacharEmbarque: (idEmbarque: number) => Promise<{ ok: boolean; error?: string }>;
+
+  // RF-32: catálogos vivos (B6)
+  versionCatalogos: number;
+  recargarCatalogos: () => Promise<void>;
 
   // Trazabilidad 360° (P-42)
   buscarTrazabilidad: (numeroSerie: string) => {
@@ -296,7 +336,11 @@ export interface PlantaContextType {
   // Cierres de Turno y Balance (F-12, P-35, P-43, INC-A, INC-D)
   cierresTurno: CierreTurno[];
   consolidarCierreTurno: (observaciones?: string) => Promise<{ ok: boolean; cierre?: CierreTurno; error?: string }>;
-  solicitarCorreccionCierre: (idCierre: number, motivo: string) => Promise<{ ok: boolean; error?: string }>;
+  solicitarCorreccionCierre: (
+    idCierre: number,
+    motivo: string,
+    valoresCorregidos: Record<string, number>
+  ) => Promise<{ ok: boolean; error?: string }>;
   solicitudesAutorizacion: SolicitudAutorizacion[];
   resolverAutorizacion: (idSolicitud: number, accion: 'APROBADA' | 'RECHAZADA', comentarios?: string) => Promise<{ ok: boolean; error?: string }>;
 
@@ -309,36 +353,44 @@ export interface PlantaContextType {
 
 const PlantaContext = createContext<PlantaContextType | undefined>(undefined);
 
+/** Sesión guardada en localStorage: solo se restaura con token vigente (DOC-05) o en modo demostración. */
+function leerSesionGuardada(): { sesion: SesionOperativa; autenticado: boolean } {
+  try {
+    const saved = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as SesionOperativa;
+      // DOC-05: solo se restaura una sesión con token vigente (o una sesión de demostración en modo demo)
+      const vigente = Boolean(parsed?.token && parsed?.expiraEn && parsed.expiraEn > Date.now());
+      const demo = IS_STATIC_REMOTE_DEMO && !parsed?.token;
+      if (parsed?.usuario?.id && parsed?.usuario?.id_rol && parsed?.linea && parsed?.turno && (vigente || demo)) {
+        setApiToken(parsed.token ?? null);
+        return { sesion: parsed, autenticado: true };
+      }
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    /* ignore */
+  }
+  return {
+    sesion: {
+      usuario: USUARIOS_OFICIALES[8],
+      linea: CATALOGO_LINEAS[0],
+      turno: CATALOGO_TURNOS[0],
+    },
+    autenticado: false,
+  };
+}
+
 // ==============================================================================
 // PROVIDER DE PLANTA
 // ==============================================================================
 export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 1. SESIÓN OPERATIVA INICIAL (solo se restaura si existe en localStorage)
-  const initialSessionState = (() => {
-    try {
-      const saved = localStorage.getItem(SESSION_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as SesionOperativa;
-        if (parsed?.usuario?.id && parsed?.usuario?.id_rol && parsed?.linea && parsed?.turno) {
-          setApiAuthHeaders(parsed.usuario.id, parsed.usuario.id_rol);
-          return { sesion: parsed, autenticado: true };
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    return {
-      sesion: {
-        usuario: USUARIOS_OFICIALES[8],
-        linea: CATALOGO_LINEAS[0],
-        turno: CATALOGO_TURNOS[0],
-      },
-      autenticado: false,
-    };
-  })();
+  const [initialSessionState] = useState(leerSesionGuardada);
 
   const [sesion, setSesion] = useState<SesionOperativa>(initialSessionState.sesion);
   const [estaAutenticado, setEstaAutenticado] = useState<boolean>(initialSessionState.autenticado);
+  const [avisoSesion, setAvisoSesion] = useState<string | null>(null);
   const [backendOnline, setBackendOnline] = useState<boolean>(false);
   const [modoMantenimiento, setModoMantenimientoState] = useState<boolean>(false);
   const [mensajeMantenimiento, setMensajeMantenimiento] = useState<string>('Operación estándar de planta activa');
@@ -466,18 +518,18 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setBitacora(SEED_BITACORA);
   };
 
-  // Sincronizar sesión con LocalStorage y headers RBAC
+  // Sincronizar sesión con LocalStorage y el token de la API
   useEffect(() => {
     if (!estaAutenticado) return;
     try {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sesion));
-      setApiAuthHeaders(sesion.usuario.id, sesion.usuario.id_rol);
+      setApiToken(sesion.token ?? null);
     } catch {
       /* ignore */
     }
   }, [sesion, estaAutenticado]);
 
-  // Consultar estado real del backend (/api/health) y modo mantenimiento
+  // RNF-07: consultar el estado del backend (/api/health) al abrir y cada 30 s, sin recargar la página
   useEffect(() => {
     let mounted = true;
     const checkHealth = async () => {
@@ -494,10 +546,79 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     };
     checkHealth();
+    const intervalo = setInterval(checkHealth, 30000);
     return () => {
       mounted = false;
+      clearInterval(intervalo);
     };
   }, []);
+
+  // RF-32: catálogos vivos desde la API; versionCatalogos fuerza a las pantallas a redibujarse
+  const [versionCatalogos, setVersionCatalogos] = useState<number>(0);
+  const recargarCatalogos = async () => {
+    const [mod, col, cli, def, tra] = await Promise.all([
+      catalogosApi.getModelos(),
+      catalogosApi.getColores(),
+      catalogosApi.getClientes(),
+      catalogosApi.getDefectos(),
+      catalogosApi.getTransportistas(),
+    ]);
+    const activos = (filas: ApiRow[]) => filas.filter((f) => f.activo !== false);
+    if (mod.ok && Array.isArray(mod.data)) {
+      reemplazarLista(
+        CATALOGO_MODELOS,
+        activos(mod.data).map((m) => ({
+          id: Number(m.id),
+          nombre_modelo: String(m.nombre_modelo),
+          capacidad_caja: Number(m.capacidad_caja),
+          descripcion: m.descripcion ? String(m.descripcion) : undefined,
+          activo: true,
+        }))
+      );
+    }
+    if (col.ok && Array.isArray(col.data)) {
+      reemplazarLista(CATALOGO_COLORES, activos(col.data).map((c) => ({ id: Number(c.id), nombre_color: String(c.nombre_color), activo: true })));
+    }
+    if (cli.ok && Array.isArray(cli.data)) {
+      reemplazarLista(
+        CATALOGO_CLIENTES,
+        activos(cli.data).map((c) => ({
+          id: Number(c.id),
+          nombre_cliente: String(c.nombre_cliente),
+          tipo_cliente: String(c.tipo_cliente || ''),
+          permite_mezcla_colores: Boolean(c.permite_mezcla_colores),
+          requiere_etiqueta: Boolean(c.requiere_etiqueta),
+          requisitos_empaque: c.requisitos_empaque ? String(c.requisitos_empaque) : undefined,
+          activo: true,
+        }))
+      );
+    }
+    if (def.ok && Array.isArray(def.data)) {
+      reemplazarLista(
+        CATALOGO_DEFECTOS_OFICIALES,
+        activos(def.data).map((d) => ({
+          id: Number(d.id),
+          categoria: String(d.categoria),
+          descripcion: String(d.descripcion),
+          severidad: d.severidad as CatalogoDefecto['severidad'],
+          activo: true,
+        }))
+      );
+    }
+    if (tra.ok && Array.isArray(tra.data)) {
+      reemplazarLista(
+        CATALOGO_TRANSPORTISTAS,
+        activos(tra.data).map((t) => ({
+          id: Number(t.id),
+          nombre: String(t.nombre),
+          rfc: String(t.rfc || ''),
+          telefono: t.telefono ? String(t.telefono) : '',
+          activo: true,
+        }))
+      );
+    }
+    setVersionCatalogos((v) => v + 1);
+  };
 
   // Sincronización integral de módulos con PostgreSQL
   const cargarOperacionCore = async () => {
@@ -572,6 +693,16 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         fecha_asignacion: o.fecha_asignacion ? String(o.fecha_asignacion) : null,
         piezas_ensambladas: Number(o.piezas_ensambladas ?? o.cantidad_ensamblada ?? 0),
         piezas_aprobadas: Number(o.piezas_aprobadas ?? o.cantidad_aprobada ?? 0),
+        piezas_probadas: Number(o.cantidad_probada ?? 0),
+        piezas_empacadas: Number(o.cantidad_empacada ?? 0),
+        piezas_embarcadas: Number(o.cantidad_embarcada ?? 0),
+        piezas_scrap: Number(o.cantidad_scrap ?? 0),
+        faltante_orden: Number(o.faltante_orden ?? 0),
+        faltante_pedido: o.faltante_pedido === null || o.faltante_pedido === undefined ? null : Number(o.faltante_pedido),
+        ordenes_en_pedido: Number(o.ordenes_en_pedido ?? 1),
+        folio_pedido: o.folio_pedido ? String(o.folio_pedido) : null,
+        cantidad_solicitada_pedido:
+          o.cantidad_solicitada_pedido === null || o.cantidad_solicitada_pedido === undefined ? null : Number(o.cantidad_solicitada_pedido),
       }));
       setOrdenes(ordenesMapeadas);
     }
@@ -847,8 +978,12 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           piezas_empacadas: Number(c.piezas_empacadas ?? 0),
           piezas_embarcadas: Number(c.piezas_embarcadas ?? 0),
           diferencia_balance: Number(c.diferencia_balance ?? 0),
-          objetivo_turno: Number(c.objetivo_turno ?? 100),
-          cumplimiento_pct: Number(c.cumplimiento_pct ?? 0),
+          piezas_reprobadas_pendientes: Number(c.piezas_reprobadas_pendientes ?? 0),
+          piezas_pendientes_calidad: Number(c.piezas_pendientes_calidad ?? 0),
+          piezas_liberadas_sin_empacar: Number(c.piezas_liberadas_sin_empacar ?? 0),
+          piezas_empacadas_sin_embarcar: Number(c.piezas_empacadas_sin_embarcar ?? 0),
+          objetivo_turno: c.objetivo_turno === null || c.objetivo_turno === undefined ? null : Number(c.objetivo_turno),
+          cumplimiento_pct: c.cumplimiento_pct === null || c.cumplimiento_pct === undefined ? null : Number(c.cumplimiento_pct),
           estado: String(c.estado || 'Cerrado') as CierreTurno['estado'],
           observaciones: String(c.observaciones || ''),
           fecha_cierre: String(c.fecha_cierre || c.fecha_hora_cierre || '').replace('T', ' ').substring(0, 19),
@@ -878,6 +1013,11 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             s.comentarios_resolucion || s.comentario_resolucion
               ? String(s.comentarios_resolucion || s.comentario_resolucion)
               : undefined,
+          cambio_antes: s.valor_anterior ? leerJsonSeguro(s.valor_anterior) : null,
+          cambio_despues: s.valor_nuevo ? leerJsonSeguro(s.valor_nuevo) : null,
+          valores_corregidos: s.datos_propuestos
+            ? ((typeof s.datos_propuestos === 'string' ? JSON.parse(s.datos_propuestos) : s.datos_propuestos) as Record<string, number>)
+            : null,
         }))
       );
     }
@@ -894,9 +1034,9 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       );
     }
 
-    if (bitRes.ok && Array.isArray(bitRes.data)) {
+    if (bitRes.ok && Array.isArray(bitRes.data?.filas)) {
       setBitacora(
-        bitRes.data.map((b: ApiRow) => ({
+        bitRes.data.filas.map((b: ApiRow) => ({
           id: Number(b.id),
           fecha: String(b.fecha || b.fecha_hora || '').replace('T', ' ').substring(0, 19),
           id_usuario: Number(b.id_usuario || 1),
@@ -914,6 +1054,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     let active = true;
     void Promise.resolve().then(() => {
       if (active) {
+        void recargarCatalogos();
         void cargarOperacionCore();
       }
     });
@@ -930,15 +1071,20 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return (PERMISOS_POR_ROL[sesion.usuario.id_rol] || []).includes(codigoPermiso);
   };
 
-  // MÉTODOS DE AUTENTICACIÓN Y SESIÓN (conectado a POST /api/auth/login + fallback demo offline)
+  // MÉTODOS DE AUTENTICACIÓN Y SESIÓN (POST /api/auth/login devuelve el token de sesión)
   const iniciarSesion = async (login: string, contrasena: string, idLinea = 1, idTurno = 1) => {
-    const res = await authApi.login(login, contrasena);
+    const res = await authApi.login(login, contrasena, idLinea, idTurno);
     const lineaObj = CATALOGO_LINEAS.find((l) => l.id === idLinea) || CATALOGO_LINEAS[0];
     const turnoObj = CATALOGO_TURNOS.find((t) => t.id === idTurno) || CATALOGO_TURNOS[0];
+    setAvisoSesion(null);
 
     if (!res.ok) {
       if (res.status === 0) {
         setBackendOnline(false);
+        // RNF-01c / D1: sin backend no se entra, salvo en el modo demostración activado a propósito
+        if (!IS_STATIC_REMOTE_DEMO) {
+          return { ok: false, error: 'Sin conexión con el servidor. No es posible iniciar sesión.' };
+        }
         const usuarioDemo = USUARIOS_OFICIALES.find(
           (u) =>
             u.usuario_login.toLowerCase() === login.trim().toLowerCase() ||
@@ -951,7 +1097,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             linea: lineaObj,
             turno: turnoObj,
           };
-          setApiAuthHeaders(usuarioDemo.id, usuarioDemo.id_rol);
+          setApiToken(null);
           try {
             localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nuevaSesion));
           } catch {
@@ -984,9 +1130,11 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       usuario: usuarioAutenticado,
       linea: lineaObj,
       turno: turnoObj,
+      token: res.data.token,
+      expiraEn: vencimientoToken(res.data.token),
     };
 
-    setApiAuthHeaders(usuarioAutenticado.id, usuarioAutenticado.id_rol);
+    setApiToken(res.data.token);
     try {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nuevaSesion));
     } catch {
@@ -998,9 +1146,10 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { ok: true };
   };
 
-  const cerrarSesion = () => {
+  const cerrarSesion = (aviso?: string) => {
     setEstaAutenticado(false);
-    setApiAuthHeaders(null, null);
+    setAvisoSesion(aviso ?? null);
+    setApiToken(null);
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
@@ -1017,15 +1166,35 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     registrarBitacora('SIMULACION', `CAMBIO_ROL: ${usuario.nombre_completo} [Rol ${idRol}]`);
   };
 
-  const cambiarLineaSesion = (idLinea: number) => {
-    const linea = CATALOGO_LINEAS.find((l) => l.id === idLinea) || CATALOGO_LINEAS[0];
-    setSesion((prev) => ({ ...prev, linea }));
-  };
+  // DOC-05: si el backend responde 401 (sesión vencida, inválida o cuenta desactivada), volver al login
+  useEffect(() => {
+    onSesionInvalida(() => cerrarSesion('Tu sesión ya no es válida. Vuelve a iniciar sesión.'));
+    return () => onSesionInvalida(null);
+  }, []);
 
-  const cambiarTurnoSesion = (idTurno: number) => {
-    const turno = CATALOGO_TURNOS.find((t) => t.id === idTurno) || CATALOGO_TURNOS[0];
-    setSesion((prev) => ({ ...prev, turno }));
-  };
+  // DOC-05: cierre por 30 minutos sin actividad y al vencer el token
+  useEffect(() => {
+    if (!estaAutenticado) return;
+    let ultimaActividad = Date.now();
+    const marcar = () => {
+      ultimaActividad = Date.now();
+    };
+    const eventos = ['mousedown', 'keydown', 'touchstart', 'scroll'];
+    eventos.forEach((ev) => window.addEventListener(ev, marcar, { passive: true }));
+    const revisar = window.setInterval(() => {
+      if (Date.now() - ultimaActividad > INACTIVIDAD_MAX_MS) {
+        cerrarSesion('Sesión cerrada por inactividad (30 minutos).');
+      } else if (sesion.expiraEn && Date.now() > sesion.expiraEn) {
+        cerrarSesion('Tu sesión venció (8 horas). Vuelve a iniciar sesión.');
+      }
+    }, 30_000);
+    return () => {
+      eventos.forEach((ev) => window.removeEventListener(ev, marcar));
+      window.clearInterval(revisar);
+    };
+  }, [estaAutenticado, sesion.expiraEn]);
+
+  // D5: la línea y el turno se eligen al entrar y viajan en el token; para cambiarlos hay que volver a iniciar sesión
 
   const setModoMantenimiento = async (activo: boolean, mensaje?: string) => {
     setModoMantenimientoState(activo);
@@ -1053,7 +1222,9 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     registrarBitacora('SISTEMA', activo ? 'MODO_MANTENIMIENTO_ACTIVADO' : 'MODO_MANTENIMIENTO_DESACTIVADO', mensaje);
   };
 
+  // RN-12 / B7: la bitácora real la escribe el backend; aquí solo se simula en modo demo o sin servidor
   const registrarBitacora = (modulo: string, accion: string, motivo?: string) => {
+    if (backendOnline && !IS_STATIC_REMOTE_DEMO) return;
     const nuevaEntrada: Bitacora = {
       id: bitacora.length + 1,
       fecha: new Date().toISOString().replace('T', ' ').substring(0, 19),
@@ -1108,6 +1279,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cantidad: number;
       fecha_compromiso: string;
       id_linea_asignada?: number | null;
+      motivo: string;
     }
   ) => {
     if (!payload.folio || payload.cantidad <= 0) {
@@ -1126,57 +1298,89 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { ok: true };
   };
 
-  const importarOrdenesCsv = async (textoCsv: string) => {
-    try {
-      const lineas = textoCsv.trim().split(/\r?\n/);
-      const items: ApiRow[] = [];
-
-      for (const line of lineas) {
-        if (!line || line.toLowerCase().startsWith('folio')) continue;
-        const [folio, modeloNombre, colorNombre, clienteNombre, cantStr, compromiso] = line.split(',').map((s) => s.trim());
-        if (!folio || !cantStr) continue;
-
-        const modelo =
-          CATALOGO_MODELOS.find((m) => m.nombre_modelo.toLowerCase() === (modeloNombre || '').toLowerCase()) ||
-          CATALOGO_MODELOS[0];
-        const color =
-          CATALOGO_COLORES.find((c) => c.nombre_color.toLowerCase() === (colorNombre || '').toLowerCase()) ||
-          CATALOGO_COLORES[0];
-        const cliente =
-          CATALOGO_CLIENTES.find((c) => c.nombre_cliente.toLowerCase().includes((clienteNombre || '').toLowerCase())) ||
-          CATALOGO_CLIENTES[0];
-
-        items.push({
-          folio,
-          id_cliente: cliente.id,
-          id_modelo: modelo.id,
-          id_color: color.id,
-          cantidad: parseInt(cantStr, 10) || 50,
-          fecha_compromiso: compromiso || '2026-11-30',
-        });
-      }
-
-      if (items.length === 0) {
-        return { ok: false, importadas: 0, error: 'No se encontraron filas válidas en el CSV' };
-      }
-
-      const res = await ordenesApi.importar({ ordenes: items, id_usuario: sesion.usuario.id });
-      if (!res.ok) return { ok: false, importadas: 0, error: res.error };
-
-      await cargarOperacionCore();
-      const total = res.data.total_importadas ?? items.length;
-      registrarBitacora('ORDENES', `IMPORTAR_CSV: ${total} órdenes cargadas masivamente`);
-      return { ok: true, importadas: total };
-    } catch {
-      return { ok: false, importadas: 0, error: 'Error al procesar el archivo CSV' };
-    }
+  // RF-01: cada fila se valida; no se sustituyen valores desconocidos y se informa qué filas no entraron
+  // RN-12: cancelar una orden pasa por la API con motivo (antes solo cambiaba la pantalla)
+  const cancelarOrden = async (idOrden: number, motivo: string) => {
+    if (!motivo || motivo.trim().length < 5) return { ok: false, error: 'Indique el motivo de la cancelación (mínimo 5 caracteres).' };
+    const res = await ordenesApi.update(idOrden, { estado: 'Cancelada', motivo: motivo.trim() });
+    if (!res.ok) return { ok: false, error: res.error };
+    await cargarOperacionCore();
+    return { ok: true };
   };
 
-  const asignarLineaOrden = async (idOrden: number, idLinea: number) => {
+  // Cancelar un embarque no despachado: libera sus cajas y queda en el historial
+  const cancelarEmbarque = async (idEmbarque: number, motivo: string) => {
+    if (!motivo || motivo.trim().length < 5) return { ok: false, error: 'Indique el motivo de la cancelación (mínimo 5 caracteres).' };
+    const res = await embarquesApi.cancelar(idEmbarque, motivo.trim());
+    if (!res.ok) return { ok: false, error: res.error };
+    await cargarOperacionCore();
+    return { ok: true };
+  };
+
+  const importarOrdenesCsv = async (textoCsv: string) => {
+    const lineas = textoCsv.split(/\r?\n/);
+    const items: ApiRow[] = [];
+    const filaDeItem: number[] = [];
+    const rechazadas: FilaRechazada[] = [];
+    const buscar = <T,>(lista: T[], valor: string, campo: (x: T) => string) =>
+      lista.find((x) => campo(x).toLowerCase() === valor.toLowerCase());
+
+    lineas.forEach((linea, i) => {
+      const texto = linea.trim();
+      if (!texto || (i === 0 && texto.toLowerCase().startsWith('folio'))) return;
+      const fila = i + 1;
+      const [folio, modeloNombre, colorNombre, clienteNombre, cantStr, compromiso] = texto.split(',').map((s) => s.trim());
+      const modelo = buscar(CATALOGO_MODELOS, modeloNombre || '', (m) => m.nombre_modelo);
+      const color = buscar(CATALOGO_COLORES, colorNombre || '', (c) => c.nombre_color);
+      const cliente = buscar(CATALOGO_CLIENTES, clienteNombre || '', (c) => c.nombre_cliente);
+      const cantidad = Number(cantStr);
+      const motivo = !folio
+        ? 'Falta el folio.'
+        : !modelo
+        ? `El modelo "${modeloNombre || ''}" no existe en el catálogo.`
+        : !color
+        ? `El color "${colorNombre || ''}" no existe en el catálogo.`
+        : !cliente
+        ? `El cliente "${clienteNombre || ''}" no existe en el catálogo.`
+        : !cantStr || !Number.isInteger(cantidad)
+        ? 'La cantidad debe ser un número entero.'
+        : !compromiso
+        ? 'Falta la fecha compromiso.'
+        : null;
+      if (motivo || !modelo || !color || !cliente) {
+        rechazadas.push({ fila, folio: folio || null, motivo: motivo || 'Fila incompleta.' });
+        return;
+      }
+      items.push({ folio, id_cliente: cliente.id, id_modelo: modelo.id, id_color: color.id, cantidad, fecha_compromiso: compromiso });
+      filaDeItem.push(fila);
+    });
+
+    if (items.length === 0) {
+      return { ok: false, importadas: 0, rechazadas, error: 'Ninguna fila del CSV es válida; revise el reporte.' };
+    }
+
+    const res = await ordenesApi.importar({ ordenes: items, id_usuario: sesion.usuario.id });
+    // El backend numera las filas del arreglo enviado; se traducen a la línea del archivo
+    const delBackend = (lista: FilaRechazada[] | undefined) =>
+      (lista || []).map((r) => ({ ...r, fila: filaDeItem[r.fila - 1] ?? r.fila }));
+    if (!res.ok) {
+      const detalle = res.detalle as { rechazadas?: FilaRechazada[] } | undefined;
+      const todas = [...rechazadas, ...delBackend(detalle?.rechazadas)].sort((a, b) => a.fila - b.fila);
+      return { ok: false, importadas: 0, rechazadas: todas, error: res.error };
+    }
+
+    await cargarOperacionCore();
+    const total = res.data.total_importadas ?? 0;
+    registrarBitacora('ORDENES', `IMPORTAR_CSV: ${total} órdenes cargadas masivamente`);
+    const todas = [...rechazadas, ...delBackend(res.data.rechazadas)].sort((a, b) => a.fila - b.fila);
+    return { ok: true, importadas: total, rechazadas: todas };
+  };
+
+  const asignarLineaOrden = async (idOrden: number, idLinea: number, motivo?: string) => {
     const linea = CATALOGO_LINEAS.find((l) => l.id === idLinea);
     if (!linea) return { ok: false, error: 'Línea no válida' };
 
-    const res = await ordenesApi.asignarLinea(idOrden, idLinea, sesion.usuario.id);
+    const res = await ordenesApi.asignarLinea(idOrden, idLinea, sesion.usuario.id, motivo);
     if (!res.ok) return { ok: false, error: res.error };
 
     await cargarOperacionCore();
@@ -1209,13 +1413,10 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const registrarDefectoEnsamble = async (idOrden: number, idDefecto: number, cantidad: number, observaciones?: string) => {
     const def = CATALOGO_DEFECTOS_OFICIALES.find((d) => d.id === idDefecto);
-    const conteoRelacionado = conteosEnsamble.find((c) => c.id_orden === idOrden) || conteosEnsamble[0];
-    if (!conteoRelacionado) {
-      return { ok: false, error: 'Registra primero un conteo de ensamble para asociar el defecto (BD-06).' };
-    }
 
+    // DOC-10: el backend liga el defecto al último conteo de esta misma orden
     const res = await ensambleApi.registrarDefecto({
-      id_ensamble: conteoRelacionado.id,
+      id_orden: idOrden,
       id_defecto: idDefecto,
       cantidad,
       motivo: (observaciones && observaciones.trim().length >= 3) ? observaciones.trim() : (def?.descripcion || 'Defecto en ensamble'),
@@ -1250,7 +1451,8 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const evaluarPruebaFuncional = async (
     idOrden: number,
     checks: { encendido: boolean; audio: boolean; carga: boolean; bluetooth: boolean },
-    idDefectoFalla?: number
+    idDefectoFalla?: number,
+    idPruebaOrigen?: number
   ) => {
     const orden = ordenes.find((o) => o.id === idOrden);
     if (!orden) return { ok: false, error: 'Orden no seleccionada para prueba funcional' };
@@ -1268,6 +1470,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       valida_carga: checks.carga,
       valida_bluetooth: checks.bluetooth,
       ...(!todasAprobadas && idDefectoFalla ? { id_defecto: idDefectoFalla, descripcion_defecto: def?.descripcion } : {}),
+      ...(idPruebaOrigen ? { id_prueba_origen: idPruebaOrigen } : {}),
     });
 
     if (!res.ok) return { ok: false, error: res.error };
@@ -1288,15 +1491,16 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // ==============================================================================
   // MÓDULO 4: CALIDAD Y DISPOSICIÓN (F-05, F-06, P-16..P-20)
   // ==============================================================================
-  const dictaminarCalidad = async (numeroSerie: string, idEstadoCalidad: number, idDefecto?: number, comentarios?: string) => {
+  const dictaminarCalidad = async (numeroSerie: string, idEstadoCalidad: number, idDefectos?: number[], comentarios?: string) => {
     const estadoObj = CATALOGO_ESTADOS_CALIDAD.find((e) => e.id === idEstadoCalidad);
+    const idDefecto = idDefectos?.[0];
     const defectoObj = CATALOGO_DEFECTOS_OFICIALES.find((d) => d.id === idDefecto);
 
     const res = await unidadesApi.dictaminar({
       numero_serie: numeroSerie,
       id_estado_calidad: idEstadoCalidad,
       id_usuario: sesion.usuario.id,
-      id_defectos: idDefecto ? [idDefecto] : undefined,
+      id_defectos: idDefectos && idDefectos.length > 0 ? idDefectos : undefined,
       comentarios: comentarios || undefined,
       motivo: comentarios || defectoObj?.descripcion || 'Dictamen de calidad registrado',
     });
@@ -1431,8 +1635,9 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     fechaProgramada: string,
     observaciones?: string
   ) => {
+    // RF-21: el pedido lo indica el usuario; el backend valida que exista y sea del cliente
     const res = await embarquesApi.create({
-      id_pedido: idPedido || `PED-${Date.now().toString().slice(-4)}`,
+      id_pedido: idPedido.trim(),
       id_cliente: idCliente,
       id_transportista: idTransportista,
       nombre_chofer: nombreChofer || 'Chofer Asignado',
@@ -1484,12 +1689,12 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { ok: true };
   };
 
-  const retirarCajaEmbarque = async (idEmbarque: number, idCaja: number) => {
+  const retirarCajaEmbarque = async (idEmbarque: number, idCaja: number, motivo: string) => {
     const res = await embarquesApi.retirarCaja({
       id_embarque: idEmbarque,
       id_caja: idCaja,
       id_usuario: sesion.usuario.id,
-      motivo: 'Retiro de andén desde estación de embarques',
+      motivo,
     });
     if (!res.ok) return { ok: false, error: res.error };
 
@@ -1497,6 +1702,16 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ...prev,
       [idEmbarque]: (prev[idEmbarque] || []).filter((id) => id !== idCaja),
     }));
+    await cargarOperacionCore();
+    return { ok: true };
+  };
+
+  const actualizarEmbarque = async (
+    idEmbarque: number,
+    cambios: { id_transportista?: number; fecha_programada?: string; observaciones?: string }
+  ) => {
+    const res = await embarquesApi.actualizar(idEmbarque, cambios);
+    if (!res.ok) return { ok: false, error: res.error };
     await cargarOperacionCore();
     return { ok: true };
   };
@@ -1555,13 +1770,18 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { ok: true, cierre: rawCierre };
   };
 
-  const solicitarCorreccionCierre = async (idCierre: number, motivo: string) => {
+  const solicitarCorreccionCierre = async (idCierre: number, motivo: string, valoresCorregidos: Record<string, number>) => {
     if (!motivo) return { ok: false, error: 'Debe especificar el motivo del ajuste del cierre' };
+    // RF-08: el líder captura los valores corregidos; al aprobarse se guardan el antes y el después
+    if (Object.keys(valoresCorregidos).length === 0) {
+      return { ok: false, error: 'Capture al menos un valor corregido del cierre.' };
+    }
     const res = await autorizacionesApi.solicitar({
       tipo: 'AJUSTE_CIERRE',
       id_referencia: idCierre,
       id_usuario_solicita: sesion.usuario.id,
       motivo,
+      valores_corregidos: valoresCorregidos,
     });
     if (!res.ok) return { ok: false, error: res.error };
 
@@ -1639,11 +1859,14 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     iniciarSesion,
     cerrarSesion,
     cambiarUsuarioSimulado,
-    cambiarLineaSesion,
-    cambiarTurnoSesion,
+    avisoSesion,
     ordenes,
     crearOrden,
     actualizarOrden,
+    versionCatalogos,
+    recargarCatalogos,
+    cancelarOrden,
+    cancelarEmbarque,
     importarOrdenesCsv,
     asignarLineaOrden,
     conteosEnsamble,
@@ -1668,6 +1891,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     crearEmbarque,
     asignarCajaEmbarque,
     retirarCajaEmbarque,
+    actualizarEmbarque,
     despacharEmbarque,
     buscarTrazabilidad,
     cierresTurno,

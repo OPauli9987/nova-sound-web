@@ -13,6 +13,7 @@ describe('Estación de Prueba Funcional y Emisión de Número de Serie (F-04, RN
     const mockRepo = {
       generarSiguienteNumeroSerie: vi.fn().mockResolvedValue('NS-PRO-202610-0001'),
       registrarPrueba: vi.fn().mockResolvedValue({ id: 50, estado_prueba: 'Aprobada' }),
+      avanceOrden: vi.fn().mockResolvedValue({ ensambladas: 10, primeras_pruebas: 0 }), // B5 / RF-33: hay piezas por probar
       crearUnidadDesdePrueba: vi.fn().mockResolvedValue({
         id: 200,
         numero_serie: 'NS-PRO-202610-0001',
@@ -25,6 +26,7 @@ describe('Estación de Prueba Funcional y Emisión de Número de Serie (F-04, RN
         id: 1,
         folio: 'ORD-001',
         nombre_modelo: 'NS-PRO',
+        id_linea_asignada: 1, // B5 / F-02: la orden es de la línea de la sesión
       }),
     } as any;
 
@@ -52,6 +54,7 @@ describe('Estación de Prueba Funcional y Emisión de Número de Serie (F-04, RN
     const mockRepo = {
       generarSiguienteNumeroSerie: vi.fn(),
       registrarPrueba: vi.fn().mockResolvedValue({ id: 51, estado_prueba: 'Reprobada' }),
+      avanceOrden: vi.fn().mockResolvedValue({ ensambladas: 10, primeras_pruebas: 0 }), // B5 / RF-33: hay piezas por probar
       registrarDefectoPrueba: vi.fn().mockResolvedValue({ id: 88 }),
       crearUnidadDesdePrueba: vi.fn(),
     } as any;
@@ -61,6 +64,7 @@ describe('Estación de Prueba Funcional y Emisión de Número de Serie (F-04, RN
         id: 1,
         folio: 'ORD-001',
         nombre_modelo: 'NS-PRO',
+        id_linea_asignada: 1, // B5 / F-02: la orden es de la línea de la sesión
       }),
     } as any;
 

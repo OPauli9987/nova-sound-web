@@ -14,13 +14,14 @@ export class AutorizacionesRepository {
     id_referencia: number;
     id_usuario_solicita: number;
     motivo: string;
+    datos_propuestos?: Record<string, number> | null;
   }): Promise<SolicitudAutorizacion> {
     const folio = await this.generarFolio();
     const query = `
       INSERT INTO solicitudes_autorizacion (
-        folio_solicitud, tipo, id_referencia, id_usuario_solicita, motivo, estado
+        folio_solicitud, tipo, id_referencia, id_usuario_solicita, motivo, estado, datos_propuestos
       )
-      VALUES ($1, $2, $3, $4, $5, 'PENDIENTE')
+      VALUES ($1, $2, $3, $4, $5, 'PENDIENTE', $6)
       RETURNING *;
     `;
     const res = await pool.query(query, [
@@ -29,6 +30,7 @@ export class AutorizacionesRepository {
       data.id_referencia,
       data.id_usuario_solicita,
       data.motivo,
+      data.datos_propuestos ? JSON.stringify(data.datos_propuestos) : null,
     ]);
     return res.rows[0];
   }
@@ -64,12 +66,22 @@ export class AutorizacionesRepository {
 
   async getAll(estado?: string): Promise<SolicitudAutorizacion[]> {
     let query = `
-      SELECT sa.*, 
+      SELECT sa.*,
              u_sol.nombre_completo as nombre_solicitante,
-             u_aut.nombre_completo as nombre_autorizador
+             u_aut.nombre_completo as nombre_autorizador,
+             cambio.valor_anterior,
+             cambio.valor_nuevo
       FROM solicitudes_autorizacion sa
       JOIN usuarios u_sol ON sa.id_usuario_solicita = u_sol.id
       LEFT JOIN usuarios u_aut ON sa.id_usuario_autoriza = u_aut.id
+      -- RF-30: el cambio aplicado con esta autorización (antes y después)
+      LEFT JOIN LATERAL (
+        SELECT b.valor_anterior, b.valor_nuevo
+        FROM bitacora b
+        WHERE b.id_autorizacion = sa.id AND b.entidad IS DISTINCT FROM 'solicitudes_autorizacion'
+        ORDER BY b.id DESC
+        LIMIT 1
+      ) cambio ON TRUE
     `;
     const params: any[] = [];
     if (estado) {

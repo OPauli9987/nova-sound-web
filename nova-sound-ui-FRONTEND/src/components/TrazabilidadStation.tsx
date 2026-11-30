@@ -49,7 +49,7 @@ export default function TrazabilidadStation() {
         <div className="panel">
           <div className="panel-header">
             <span className="panel-title">CONSULTA POR NÚMERO DE SERIE OFICIAL (P-42)</span>
-            <span className="badge badge-accent">SERIAL_SEARCH</span>
+            <span className="badge badge-accent">BÚSQUEDA DE SERIE</span>
           </div>
           <div className="panel-body">
             <form onSubmit={handleBuscar} style={{ display: 'flex', gap: '0.75rem' }}>

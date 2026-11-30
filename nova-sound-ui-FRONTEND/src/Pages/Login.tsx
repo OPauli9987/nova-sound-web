@@ -1,11 +1,6 @@
 import React, { useState } from 'react';
-import {
-  usePlanta,
-  USUARIOS_OFICIALES,
-  NOMBRES_ROLES,
-  CATALOGO_LINEAS,
-  CATALOGO_TURNOS,
-} from '../context/PlantaContext';
+import { usePlanta, CATALOGO_LINEAS, CATALOGO_TURNOS } from '../context/PlantaContext';
+import { IS_STATIC_REMOTE_DEMO } from '../services/apiClient';
 import Icon from '../components/common/Icon';
 import LogoBocina from '../components/common/LogoBocina';
 
@@ -23,10 +18,11 @@ const PAL = {
 };
 
 export default function Login() {
-  const { iniciarSesion, backendOnline, modoMantenimiento } = usePlanta();
+  const { iniciarSesion, backendOnline, modoMantenimiento, mensajeMantenimiento, avisoSesion } = usePlanta();
 
-  const [loginInput, setLoginInput] = useState('admin_ns');
-  const [contrasenaInput, setContrasenaInput] = useState('123456');
+  // RNF-01c: el formulario arranca vacío (sin usuario ni contraseña precargados)
+  const [loginInput, setLoginInput] = useState('');
+  const [contrasenaInput, setContrasenaInput] = useState('');
   const [lineaId, setLineaId] = useState<number>(1);
   const [turnoId, setTurnoId] = useState<number>(1);
   const [mostrarPassword, setMostrarPassword] = useState(false);
@@ -49,12 +45,6 @@ export default function Login() {
     if (!res.ok) {
       setErrorMensaje(res.error || 'Credenciales no válidas.');
     }
-  };
-
-  const aplicarAccesoRapido = (login: string) => {
-    setLoginInput(login);
-    setContrasenaInput('123456');
-    setErrorMensaje(null);
   };
 
   return (
@@ -182,7 +172,7 @@ export default function Login() {
                     fontWeight: 800,
                   }}
                 >
-                  HMI / MES
+                  TERMINAL DE PLANTA
                 </span>
               </h1>
               <div style={{ fontSize: '11.5px', color: PAL.textDim, marginTop: '2px' }}>
@@ -202,10 +192,10 @@ export default function Login() {
               }}
               title={
                 !backendOnline
-                  ? 'Backend API no detectado en localhost:4000'
+                  ? 'No hay conexión con el servidor'
                   : modoMantenimiento
                   ? 'Sistema en modo mantenimiento'
-                  : 'Conectado a Backend API'
+                  : 'Conectado al servidor'
               }
             >
               <span
@@ -218,11 +208,38 @@ export default function Login() {
                   border: `1px solid ${!backendOnline ? '#b91c1c' : modoMantenimiento ? '#b45309' : '#059669'}`,
                 }}
               />
-              {!backendOnline ? 'API OFFLINE' : modoMantenimiento ? 'MANTENIMIENTO' : 'ONLINE'}
+              {!backendOnline ? 'SIN SERVIDOR' : modoMantenimiento ? 'MANTENIMIENTO' : 'EN LÍNEA'}
             </div>
           </div>
 
           <div style={{ padding: '16px 24px', flex: 1 }}>
+            {/* RNF-07: el mensaje de mantenimiento completo, no solo el indicador */}
+            {backendOnline && modoMantenimiento && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: '12px',
+                  padding: '10px 12px',
+                  border: '1px solid #b45309',
+                  backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                  color: '#b45309',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                }}
+              >
+                AVISO DE MANTENIMIENTO: {mensajeMantenimiento}. Las capturas están deshabilitadas; las consultas siguen disponibles.
+              </div>
+            )}
+            {IS_STATIC_REMOTE_DEMO && (
+              <div className="alert-banner alert-banner-warn" style={{ marginBottom: '12px' }} role="status">
+                <span>MODO DEMOSTRACIÓN — datos ficticios. No hay conexión con el servidor de planta.</span>
+              </div>
+            )}
+            {avisoSesion && !errorMensaje && (
+              <div className="alert-banner alert-banner-warn" style={{ marginBottom: '12px' }} role="status">
+                <span>{avisoSesion}</span>
+              </div>
+            )}
             {errorMensaje && (
               <div className="alert-banner alert-banner-error" style={{ marginBottom: '12px' }}>
                 <Icon name="error" size={18} color="#dc2626" />
@@ -245,7 +262,7 @@ export default function Login() {
                   className="form-input"
                   value={loginInput}
                   onChange={(e) => setLoginInput(e.target.value)}
-                  placeholder="Ej. admin_ns, op_ensamble..."
+                  placeholder="Tu usuario o nómina"
                   autoComplete="username"
                 />
               </div>
@@ -324,47 +341,6 @@ export default function Login() {
               </button>
             </form>
 
-            {/* Accesos rápidos de prueba (9 roles oficiales del backend auditado) */}
-            <div style={{ marginTop: '16px', paddingTop: '12px', borderTop: `1px solid ${PAL.borderSoft}` }}>
-              <div
-                style={{
-                  fontSize: '10.5px',
-                  fontFamily: 'var(--font-mono)',
-                  fontWeight: 700,
-                  color: PAL.textMuted,
-                  textTransform: 'uppercase',
-                  marginBottom: '8px',
-                }}
-              >
-                Accesos Rápidos (Roles Oficiales — Pass: 123456)
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                {USUARIOS_OFICIALES.map((u) => {
-                  const selected = loginInput === u.usuario_login;
-                  return (
-                    <button
-                      key={u.id}
-                      type="button"
-                      onClick={() => aplicarAccesoRapido(u.usuario_login)}
-                      style={{
-                        padding: '4px 8px',
-                        fontSize: '10.5px',
-                        fontFamily: 'var(--font-mono)',
-                        fontWeight: selected ? 800 : 600,
-                        backgroundColor: selected ? PAL.accent : '#ffffff',
-                        color: PAL.carbon,
-                        border: `1px solid ${selected ? PAL.carbon : PAL.border}`,
-                        borderRadius: '2px',
-                        cursor: 'pointer',
-                      }}
-                      title={`${u.nombre_completo} (${u.nomina})`}
-                    >
-                      {NOMBRES_ROLES[u.id_rol]} · {u.usuario_login}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
         </div>
       </div>

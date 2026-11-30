@@ -1,4 +1,5 @@
 import { pool } from '../config/db.js';
+import { registrarAuditoria } from '../utils/auditoria.js';
 
 export class EmbarquesRepository {
   async getAll() {
@@ -52,9 +53,81 @@ export class EmbarquesRepository {
     return res.rows[0] || null;
   }
 
+  // RF-21: pedido por id o por folio (sin crear pedidos nuevos)
+  async findPedido(idOFolio: number | string) {
+    const raw = String(idOFolio).trim();
+    const res = /^\d+$/.test(raw)
+      ? await pool.query('SELECT id, folio, id_cliente FROM pedido WHERE id = $1', [Number(raw)])
+      : await pool.query('SELECT id, folio, id_cliente FROM pedido WHERE UPPER(folio) = UPPER($1) LIMIT 1', [raw]);
+    return res.rows[0] || null;
+  }
+
+  async existeReferencia(referencia: string) {
+    const res = await pool.query('SELECT 1 FROM embarque WHERE UPPER(referencia_embarque) = UPPER($1)', [referencia.trim()]);
+    return res.rows.length > 0;
+  }
+
+  // F-10: embarque en el que la caja está cargada actualmente (si lo hay)
+  async embarqueActivoDeCaja(idCaja: number) {
+    const res = await pool.query(
+      `SELECT e.id, e.referencia_embarque, e.estado
+       FROM embarque_caja ec JOIN embarque e ON e.id = ec.id_embarque
+       WHERE ec.id_caja = $1 AND ec.fecha_retiro IS NULL
+       LIMIT 1`,
+      [idCaja]
+    );
+    return res.rows[0] || null;
+  }
+
+  // RF-22: editar transportista, fecha programada y observaciones (pedido y cliente no cambian)
+  async actualizar(
+    id: number,
+    cambios: { id_transportista?: number; fecha_programada?: string; observaciones?: string },
+    idUsuario: number
+  ) {
+    const prev = await this.getById(id);
+    const res = await pool.query(
+      `UPDATE embarque
+       SET id_transportista = COALESCE($1, id_transportista),
+           fecha_programada = COALESCE($2::date, fecha_programada),
+           observaciones = COALESCE($3, observaciones)
+       WHERE id = $4
+       RETURNING *;`,
+      [cambios.id_transportista ?? null, cambios.fecha_programada ?? null, cambios.observaciones ?? null, id]
+    );
+    const actualizado = res.rows[0];
+    const antes = {
+      id_transportista: prev?.id_transportista,
+      fecha_programada: prev?.fecha_programada,
+      observaciones: prev?.observaciones,
+    };
+
+    // RNF-03: Registrar en embarque_historial
+    await pool.query(
+      `INSERT INTO embarque_historial (id_embarque, operacion, estado_anterior, estado_nuevo, id_usuario, detalle)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, 'Edición de embarque', prev?.estado, actualizado.estado, idUsuario, `Cambios: ${JSON.stringify(cambios)}`]
+    );
+
+    // RN-12 / BD-15: Registrar en bitácora unificada
+    await registrarAuditoria(pool, {
+      id_usuario: idUsuario,
+      modulo: 'Embarques',
+      accion: `Edición de embarque ${actualizado.referencia_embarque}`,
+      entidad: 'embarque',
+      id_registro: id,
+      antes: JSON.stringify(antes),
+      despues: JSON.stringify(cambios),
+      motivo: 'Actualización de datos del embarque',
+    });
+
+    return actualizado;
+  }
+
   async create(data: {
     referencia_embarque?: string;
-    id_pedido?: number | string;
+    id_pedido: number;
+    folio_pedido?: string;
     id_cliente: number;
     id_transportista: number;
     fecha_programada: string;
@@ -66,33 +139,6 @@ export class EmbarquesRepository {
       const refRes = await pool.query('SELECT id FROM embarque ORDER BY id DESC LIMIT 1;');
       const nextId = refRes.rows.length > 0 ? Number(refRes.rows[0].id) + 1 : 1;
       referencia = `EMB-2026-${String(nextId).padStart(3, '0')}`;
-    }
-
-    let resolvedIdPedido = 1;
-    let folioPedido: string | null = null;
-    if (data.id_pedido !== undefined && data.id_pedido !== null && String(data.id_pedido).trim() !== '') {
-      const rawPedido = String(data.id_pedido).trim();
-      if (!isNaN(Number(rawPedido)) && Number(rawPedido) > 0) {
-        resolvedIdPedido = Number(rawPedido);
-      } else {
-        folioPedido = rawPedido;
-        const foundPedido = await pool.query(
-          'SELECT id FROM pedido WHERE UPPER(folio) = UPPER($1) LIMIT 1;',
-          [rawPedido]
-        );
-        if (foundPedido.rows.length > 0) {
-          resolvedIdPedido = Number(foundPedido.rows[0].id);
-        } else {
-          const insertedPedido = await pool.query(
-            `INSERT INTO pedido (folio, id_cliente, fecha_pedido, fecha_compromiso, estado)
-             VALUES ($1, $2, CURRENT_DATE, CURRENT_DATE + 7, 'En Producción')
-             ON CONFLICT (folio) DO UPDATE SET folio = EXCLUDED.folio
-             RETURNING id;`,
-            [rawPedido, data.id_cliente]
-          );
-          resolvedIdPedido = Number(insertedPedido.rows[0].id);
-        }
-      }
     }
 
     const rawFecha = String(data.fecha_programada || new Date().toISOString()).trim();
@@ -110,7 +156,7 @@ export class EmbarquesRepository {
     `;
     const res = await pool.query(query, [
       referencia,
-      resolvedIdPedido,
+      data.id_pedido,
       data.id_cliente,
       data.id_transportista,
       fechaProgramada,
@@ -127,23 +173,19 @@ export class EmbarquesRepository {
     );
 
     // RN-12 / BD-15: Registrar en bitácora unificada
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        data.id_usuario_creo,
-        'Embarques',
-        `Creación de embarque ${nuevo.referencia_embarque}`,
-        'embarque',
-        nuevo.id,
-        JSON.stringify({ referencia_embarque: nuevo.referencia_embarque, estado: 'Programado' }),
-        data.observaciones || 'Programación de embarque',
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: data.id_usuario_creo,
+      modulo: 'Embarques',
+      accion: `Creación de embarque ${nuevo.referencia_embarque}`,
+      entidad: 'embarque',
+      id_registro: nuevo.id,
+      despues: JSON.stringify({ referencia_embarque: nuevo.referencia_embarque, estado: 'Programado' }),
+      motivo: data.observaciones || 'Programación de embarque',
+    });
 
     return {
       ...nuevo,
-      ...(folioPedido ? { folio_pedido: folioPedido } : {}),
+      ...(data.folio_pedido ? { folio_pedido: data.folio_pedido } : {}),
       cajas: [],
       total_cajas: 0,
       total_piezas: 0,
@@ -209,20 +251,16 @@ export class EmbarquesRepository {
     );
 
     // RN-12 / BD-15: Registrar en bitácora unificada
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        idUsuarioConfirmo,
-        'Embarques',
-        `Despacho confirmado de embarque ${despachado?.referencia_embarque || id}`,
-        'embarque',
-        id,
-        prev?.estado || 'En Carga',
-        'Despachado',
-        'Salida autorizada de planta',
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: idUsuarioConfirmo,
+      modulo: 'Embarques',
+      accion: `Despacho confirmado de embarque ${despachado?.referencia_embarque || id}`,
+      entidad: 'embarque',
+      id_registro: id,
+      antes: prev?.estado || 'En Carga',
+      despues: 'Despachado',
+      motivo: 'Salida autorizada de planta',
+    });
 
     return despachado;
   }
@@ -257,19 +295,15 @@ export class EmbarquesRepository {
     );
 
     // RN-12 / BD-15: Registrar en bitácora unificada
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        idUsuario,
-        'Embarques',
-        `Asignación de caja ID ${idCaja} a embarque ID ${idEmbarque}`,
-        'embarque_caja',
-        asignada.id,
-        JSON.stringify({ id_embarque: idEmbarque, id_caja: idCaja }),
-        'Carga en andén',
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: idUsuario,
+      modulo: 'Embarques',
+      accion: `Asignación de caja ID ${idCaja} a embarque ID ${idEmbarque}`,
+      entidad: 'embarque_caja',
+      id_registro: asignada.id,
+      despues: JSON.stringify({ id_embarque: idEmbarque, id_caja: idCaja }),
+      motivo: 'Carga en andén',
+    });
 
     return asignada;
   }
@@ -303,22 +337,52 @@ export class EmbarquesRepository {
     );
 
     // RN-12 / BD-15: Registrar en bitácora unificada
-    await pool.query(
-      `INSERT INTO bitacora (id_usuario, modulo, accion, entidad, id_registro_afectado, valor_anterior, valor_nuevo, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        idUsuario,
-        'Embarques',
-        `Retiro de caja ID ${idCaja} del embarque ID ${idEmbarque}`,
-        'embarque_caja',
-        retirada?.id || idEmbarque,
-        `id_caja=${idCaja} (Activa)`,
-        `id_caja=${idCaja} (Retirada)`,
-        motivo,
-      ]
-    );
+    await registrarAuditoria(pool, {
+      id_usuario: idUsuario,
+      modulo: 'Embarques',
+      accion: `Retiro de caja ID ${idCaja} del embarque ID ${idEmbarque}`,
+      entidad: 'embarque_caja',
+      id_registro: retirada?.id || idEmbarque,
+      antes: `id_caja=${idCaja} (Activa)`,
+      despues: `id_caja=${idCaja} (Retirada)`,
+      motivo: motivo,
+    });
 
     return retirada;
+  }
+
+  async cancelar(id: number, idUsuario: number, motivo: string) {
+    const prev = await this.getById(id);
+    const liberadas = await pool.query(
+      `UPDATE embarque_caja
+       SET fecha_retiro = CURRENT_TIMESTAMP, id_usuario_retira = $1, motivo_retiro = $2
+       WHERE id_embarque = $3 AND fecha_retiro IS NULL
+       RETURNING id_caja;`,
+      [idUsuario, `Cancelación del embarque: ${motivo}`, id]
+    );
+    const res = await pool.query(`UPDATE embarque SET estado = 'Cancelado' WHERE id = $1 RETURNING *;`, [id]);
+    const cancelado = res.rows[0];
+
+    // RNF-03: historial del embarque
+    await pool.query(
+      `INSERT INTO embarque_historial (id_embarque, operacion, estado_anterior, estado_nuevo, id_usuario, detalle)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, 'Cancelación de embarque', prev?.estado, 'Cancelado', idUsuario, `Motivo: ${motivo}. Cajas liberadas: ${liberadas.rows.length}`]
+    );
+
+    // RN-12: bitácora con antes y después
+    await registrarAuditoria(pool, {
+      id_usuario: idUsuario,
+      modulo: 'Embarques',
+      accion: `Cancelación de embarque ${cancelado.referencia_embarque}`,
+      entidad: 'embarque',
+      id_registro: id,
+      antes: { estado: prev?.estado, cajas: liberadas.rows.map((r: any) => r.id_caja) },
+      despues: { estado: 'Cancelado', cajas: [] },
+      motivo,
+    });
+
+    return { ...cancelado, cajas_liberadas: liberadas.rows.length };
   }
 
   async getHistorial(idEmbarque: number) {

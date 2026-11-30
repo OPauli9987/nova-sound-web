@@ -1,6 +1,22 @@
 import { pool } from '../config/db.js';
 
+export type TablaCatalogo = 'modelos' | 'colores' | 'clientes' | 'catalogo_defectos';
+
 export class CatalogosRepository {
+  // RF-32: actualiza solo los campos validados por el controlador; devuelve el antes y el después
+  async actualizar(tabla: TablaCatalogo, id: number, cambios: Record<string, unknown>) {
+    const prev = (await pool.query(`SELECT * FROM ${tabla} WHERE id = $1`, [id])).rows[0];
+    if (!prev) return null;
+    const campos = Object.keys(cambios);
+    if (campos.length === 0) return { antes: prev, despues: prev };
+    const sets = campos.map((c, i) => `${c} = $${i + 1}`).join(', ');
+    const res = await pool.query(`UPDATE ${tabla} SET ${sets} WHERE id = $${campos.length + 1} RETURNING *`, [
+      ...campos.map((c) => cambios[c]),
+      id,
+    ]);
+    return { antes: prev, despues: res.rows[0] };
+  }
+
   async getLineas() {
     const res = await pool.query('SELECT * FROM lineas ORDER BY id ASC');
     return res.rows;

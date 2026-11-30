@@ -2,6 +2,10 @@ import { pool } from '../config/db.js';
 import { PruebasRepository } from '../repositories/pruebas.repository.js';
 import { OrdenesRepository } from '../repositories/ordenes.repository.js';
 import { EstadosCalidadEnum } from '../types/index.js';
+import { errorConEstado } from '../utils/errores.js';
+
+// RN-03: candado de transacción para que dos pruebas simultáneas no calculen la misma serie
+const CANDADO_SERIE = 4_030_001;
 
 export class PruebasService {
   constructor(
@@ -21,6 +25,7 @@ export class PruebasService {
     valida_bluetooth: boolean;
     id_defecto?: number;
     descripcion_defecto?: string;
+    id_prueba_origen?: number;
   }) {
     const orden = await this.ordenesRepo.getById(data.id_orden);
     if (!orden) {
@@ -42,10 +47,40 @@ export class PruebasService {
       throw err;
     }
 
+    // F-02 / RF-33: se prueban piezas de una orden de la línea de la sesión y que no esté cancelada ni completada
+    if (Number(orden.id_linea_asignada) !== Number(data.id_linea)) {
+      throw errorConEstado(`La orden ${orden.folio} no está asignada a la Línea ${data.id_linea}.`, 400);
+    }
+    if (orden.estado === 'Cancelada' || orden.estado === 'Completada') {
+      throw errorConEstado(`La orden ${orden.folio} está ${orden.estado}; no admite más pruebas.`, 400);
+    }
+
     const client = await this.dbPool.connect();
 
     try {
       await client.query('BEGIN');
+      // RN-03 / RF-33: candado de transacción (serie única y conteo de piezas por probar); se libera en COMMIT/ROLLBACK
+      await client.query('SELECT pg_advisory_xact_lock($1)', [CANDADO_SERIE]);
+
+      if (data.id_prueba_origen) {
+        // CASO-02: una re-prueba repite una prueba reprobada de la misma orden, una sola vez
+        const origen = await this.repo.buscarPruebaOrigen(client, data.id_prueba_origen);
+        if (!origen || Number(origen.id_orden) !== Number(data.id_orden) || origen.estado_prueba !== 'Reprobada') {
+          throw errorConEstado('La re-prueba debe referirse a una prueba reprobada de la misma orden.', 400);
+        }
+        if (origen.ya_reprobada) {
+          throw errorConEstado('Esa prueba reprobada ya fue re-probada.', 409);
+        }
+      } else {
+        // RF-33: no se prueban más piezas (unidades distintas) que las ensambladas
+        const avance = await this.repo.avanceOrden(client, data.id_orden);
+        if (Number(avance.primeras_pruebas) >= Number(avance.ensambladas)) {
+          throw errorConEstado(
+            `No hay piezas ensambladas pendientes de probar en la orden ${orden.folio} (ensambladas ${avance.ensambladas}, ya probadas ${avance.primeras_pruebas}). Si es una re-prueba, indique la prueba reprobada.`,
+            400
+          );
+        }
+      }
 
       if (aprobado) {
         // F-04 / RN-04 / BD-03 / BD-08: La serie NACE en unidades apuntando a la prueba aprobada (id_prueba UNIQUE)
@@ -57,11 +92,13 @@ export class PruebasService {
           id_linea: data.id_linea,
           id_turno: data.id_turno,
           id_usuario: data.id_operador,
-          valida_encendido: true,
-          valida_audio: true,
-          valida_carga: true,
-          valida_bluetooth: true,
+          // RF-09: se guarda lo que llegó (aquí los 4 llegaron en verdadero)
+          valida_encendido: data.valida_encendido,
+          valida_audio: data.valida_audio,
+          valida_carga: data.valida_carga,
+          valida_bluetooth: data.valida_bluetooth,
           estado_prueba: 'Aprobada',
+          id_prueba_origen: data.id_prueba_origen ?? null,
         });
 
         // RN-01 / F-04 / F-05 / F-07: La unidad nace con id_estado_calidad = null (Pendiente de inspección de Calidad).
@@ -73,6 +110,9 @@ export class PruebasService {
           id_turno: data.id_turno,
           numero_serie: numeroSerie,
           id_estado_calidad: null,
+          // RN-03: la unidad guarda el modelo y color con que nació
+          id_modelo: orden.id_modelo,
+          id_color: orden.id_color,
         });
 
         await client.query('COMMIT');
@@ -96,6 +136,7 @@ export class PruebasService {
           valida_carga: data.valida_carga,
           valida_bluetooth: data.valida_bluetooth,
           estado_prueba: 'Reprobada',
+          id_prueba_origen: data.id_prueba_origen ?? null,
         });
 
         if (data.id_defecto) {
@@ -116,8 +157,14 @@ export class PruebasService {
           mensaje: 'Prueba funcional reprobada. Falla registrada en catálogo de defectos (sin serie emitida).',
         };
       }
-    } catch (err) {
+    } catch (err: any) {
       await client.query('ROLLBACK');
+      // RF-11: defecto que no está en el catálogo (llave foránea) → mensaje claro
+      if (err?.code === '23503' && String(err?.message || '').includes('prueba_defectos')) {
+        const e = new Error('El defecto indicado no existe en el catálogo.');
+        (e as any).statusCode = 400;
+        throw e;
+      }
       throw err;
     } finally {
       client.release();
@@ -126,5 +173,9 @@ export class PruebasService {
 
   async getRecientes(limit = 20) {
     return this.repo.getRecientes(limit);
+  }
+
+  async getReprobadasPendientes(idOrden: number) {
+    return this.repo.getReprobadasPendientes(idOrden);
   }
 }

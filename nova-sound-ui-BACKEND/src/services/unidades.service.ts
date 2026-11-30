@@ -1,6 +1,25 @@
 import { UnidadesRepository } from '../repositories/unidades.repository.js';
 import { EstadosCalidadEnum } from '../types/index.js';
 
+const { APROBADA, EN_RETRABAJO, EN_RETENCION, SCRAP } = EstadosCalidadEnum;
+
+// RN-13: desde cada estado, a cuáles se puede pasar (sin dictamen previo se permite cualquiera; Scrap es final)
+const TRANSICIONES_CALIDAD: Record<number, number[]> = {
+  [EN_RETRABAJO]: [APROBADA, EN_RETENCION, SCRAP],
+  [EN_RETENCION]: [APROBADA, EN_RETRABAJO, SCRAP],
+  [APROBADA]: [EN_RETENCION, EN_RETRABAJO],
+  [SCRAP]: [],
+};
+
+// RF-12: estos dictámenes deben indicar al menos un defecto
+const ESTADOS_CON_DEFECTO: number[] = [EN_RETRABAJO, EN_RETENCION, SCRAP];
+
+function errorConEstado(mensaje: string, statusCode: number) {
+  const err = new Error(mensaje);
+  (err as any).statusCode = statusCode;
+  return err;
+}
+
 export class UnidadesService {
   constructor(private repo = new UnidadesRepository()) {}
 
@@ -28,6 +47,44 @@ export class UnidadesService {
       throw err;
     }
 
+    // RNF-03: lo que ya salió de planta no cambia de estado
+    if (unidad.embarcada) {
+      throw errorConEstado(`La unidad ${serialLimpio} ya salió en un embarque despachado; su estado de calidad no se puede cambiar.`, 409);
+    }
+
+    const estadoMap: Record<number, string> = {
+      0: 'Pendiente',
+      [EstadosCalidadEnum.APROBADA]: 'Aprobada',
+      [EstadosCalidadEnum.EN_RETRABAJO]: 'En retrabajo',
+      [EstadosCalidadEnum.EN_RETENCION]: 'En retención',
+      [EstadosCalidadEnum.SCRAP]: 'Scrap',
+    };
+
+    // RN-13: solo transiciones válidas
+    const actual = unidad.id_estado_calidad ?? null;
+    if (actual !== null) {
+      const permitidos = TRANSICIONES_CALIDAD[actual] ?? [];
+      if (!permitidos.includes(payload.id_estado_calidad)) {
+        throw errorConEstado(
+          actual === SCRAP
+            ? `La unidad ${serialLimpio} está en Scrap; es un estado final y no admite otro dictamen.`
+            : actual === payload.id_estado_calidad
+              ? `La unidad ${serialLimpio} ya está en "${estadoMap[actual]}".`
+              : `No se permite pasar de "${estadoMap[actual]}" a "${estadoMap[payload.id_estado_calidad]}".`,
+          409
+        );
+      }
+    }
+
+    // RF-12: retrabajo, retención y scrap llevan al menos un defecto válido del catálogo
+    const defectos = [...new Set(payload.id_defectos ?? [])];
+    if (ESTADOS_CON_DEFECTO.includes(payload.id_estado_calidad) && defectos.length === 0) {
+      throw errorConEstado(`Indique al menos un defecto para dictaminar "${estadoMap[payload.id_estado_calidad]}".`, 400);
+    }
+    if (defectos.length > 0 && (await this.repo.contarDefectosActivos(defectos)) !== defectos.length) {
+      throw errorConEstado('Uno o más defectos indicados no existen en el catálogo.', 400);
+    }
+
     // Si vienen pruebas opcionales en el payload, verificar consistencia
     if (payload.pruebas) {
       const todasLasPruebasPasaron =
@@ -43,14 +100,6 @@ export class UnidadesService {
       }
     }
 
-    const estadoMap: Record<number, string> = {
-      0: 'Pendiente',
-      [EstadosCalidadEnum.APROBADA]: 'Aprobada',
-      [EstadosCalidadEnum.EN_RETRABAJO]: 'En retrabajo',
-      [EstadosCalidadEnum.EN_RETENCION]: 'En retención',
-      [EstadosCalidadEnum.SCRAP]: 'Scrap',
-    };
-
     const estadoAnterior = (unidad.id_estado_calidad !== null ? estadoMap[unidad.id_estado_calidad] : null) || 'Pendiente';
     const estadoNuevo = estadoMap[payload.id_estado_calidad] || 'Desconocido';
 
@@ -63,8 +112,8 @@ export class UnidadesService {
     });
 
     // 2. Asociar defectos del catálogo si se reportaron
-    if (payload.id_defectos && payload.id_defectos.length > 0) {
-      for (const idDefecto of payload.id_defectos) {
+    if (defectos.length > 0) {
+      for (const idDefecto of defectos) {
         await this.repo.insertDefectoInspeccion(idInspeccion, idDefecto);
       }
     }

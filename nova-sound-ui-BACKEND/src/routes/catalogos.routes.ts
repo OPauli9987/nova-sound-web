@@ -17,3 +17,9 @@ catalogosRouter.get('/clientes', CatalogosController.getClientes);
 catalogosRouter.post('/clientes', requirePermission('SISTEMAS_ADMIN'), CatalogosController.createCliente);
 catalogosRouter.get('/transportistas', CatalogosController.getTransportistas);
 catalogosRouter.get('/roles', CatalogosController.getRoles);
+
+// RF-32: edición y desactivación de catálogos (no se borran, para conservar el historial)
+catalogosRouter.patch('/modelos/:id', requirePermission('SISTEMAS_ADMIN'), CatalogosController.updateModelo);
+catalogosRouter.patch('/colores/:id', requirePermission('SISTEMAS_ADMIN'), CatalogosController.updateColor);
+catalogosRouter.patch('/clientes/:id', requirePermission('SISTEMAS_ADMIN'), CatalogosController.updateCliente);
+catalogosRouter.patch('/defectos/:id', requirePermission('SISTEMAS_ADMIN'), CatalogosController.updateDefecto);

@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import { apiRouter } from './routes/index.js';
+import { responderError } from './utils/errores.js';
 
 export const app = express();
 
@@ -24,6 +25,11 @@ app.use((req, _res, next) => {
 
 // Enrutador principal de la API
 app.use('/api', apiRouter);
+
+// RNF-02: errores no atrapados (por ejemplo, JSON mal formado) → mensaje en español
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  responderError(res, err);
+});
 
 // Manejador de rutas no encontradas (404)
 app.use((_req, res) => {

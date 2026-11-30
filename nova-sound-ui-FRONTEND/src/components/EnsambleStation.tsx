@@ -1,5 +1,9 @@
-import React, { useState, useRef } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { usePlanta, CATALOGO_DEFECTOS_OFICIALES } from '../context/PlantaContext';
+import { aQuery, descargarArchivo, reportesApi } from '../services/apiClient';
+
+// Fecha de la BD (UTC), la misma con la que se guardan los objetivos y el ensamble
+const hoyUtc = () => new Date().toISOString().split('T')[0];
 
 export default function EnsambleStation() {
   const {
@@ -13,9 +17,11 @@ export default function EnsambleStation() {
   } = usePlanta();
   const puedeOperar = tienePermiso('ENSAMBLE_REGISTRAR');
 
-  // Filtrar órdenes asignadas a la línea activa de la sesión
-  const ordenesLinea = ordenes.filter((o) => o.id_linea_asignada === sesion.linea.id);
-  const [ordenSeleccionadaId, setOrdenSeleccionadaId] = useState<number>(ordenesLinea[0]?.id || ordenes[0]?.id || 1);
+  // F-02: solo órdenes asignadas a la línea de la sesión que admiten producción
+  const ordenesLinea = ordenes.filter(
+    (o) => o.id_linea_asignada === sesion.linea.id && o.estado !== 'Cancelada' && o.estado !== 'Completada'
+  );
+  const [ordenSeleccionadaId, setOrdenSeleccionadaId] = useState<number>(ordenesLinea[0]?.id || 0);
   const [cantidadPiezas, setCantidadPiezas] = useState<number>(10);
   const [turnoForm, setTurnoForm] = useState<string>(sesion.turno.nombre_turno || 'Turno A');
   const [marcarConDefecto, setMarcarConDefecto] = useState<boolean>(false);
@@ -30,12 +36,46 @@ export default function EnsambleStation() {
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
   const cantidadInputRef = useRef<HTMLInputElement>(null);
 
-  const ordenActiva = ordenes.find((o) => o.id === ordenSeleccionadaId) || ordenesLinea[0] || ordenes[0];
+  const ordenActiva = ordenesLinea.find((o) => o.id === ordenSeleccionadaId) || ordenesLinea[0];
 
-  // Totales de la línea y turno actuales
+  // Totales de la línea y turno actuales (solo lo de hoy)
   const totalPiezasTurno = conteosEnsamble
-    .filter((c) => c.id_linea === sesion.linea.id && c.id_turno === sesion.turno.id)
+    .filter((c) => c.id_linea === sesion.linea.id && c.id_turno === sesion.turno.id && c.fecha_hora.substring(0, 10) === hoyUtc())
     .reduce((sum, c) => sum + c.cantidad, 0);
+
+  // RF-05 / RF-06: objetivo real del turno y la línea (suma de modelos), definido en Órdenes
+  const [objetivoTurno, setObjetivoTurno] = useState<number | null>(null);
+  useEffect(() => {
+    let vigente = true;
+    reportesApi.objetivos({ fecha: hoyUtc(), id_turno: sesion.turno.id, id_linea: sesion.linea.id }).then((res) => {
+      if (!vigente) return;
+      const total = res.ok ? res.data.reduce((s, o) => s + Number(o.cantidad_objetivo || 0), 0) : 0;
+      setObjetivoTurno(total > 0 ? total : null);
+    });
+    return () => {
+      vigente = false;
+    };
+  }, [sesion.turno.id, sesion.linea.id]);
+  // DOC-03: exportar el reporte de ensamble de la línea de la sesión en el rango elegido
+  const [exportDesde, setExportDesde] = useState<string>(hoyUtc());
+  const [exportHasta, setExportHasta] = useState<string>(hoyUtc());
+  const exportarEnsamble = async () => {
+    const res = await descargarArchivo(
+      `/ensamble/exportar${aQuery({ fecha_desde: exportDesde, fecha_hasta: exportHasta, id_linea: sesion.linea.id })}`
+    );
+    if (!res.ok) {
+      setMensaje({ tipo: 'err', texto: res.error || 'No se pudo exportar el reporte de ensamble' });
+      return;
+    }
+    const url = URL.createObjectURL(res.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Reporte_Ensamble_${sesion.linea.nombre_linea}_${exportDesde}_${exportHasta}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  const textoObjetivo = objetivoTurno === null ? 'sin objetivo' : String(objetivoTurno);
+  const avanceObjetivo = objetivoTurno ? Math.min(100, Math.round((totalPiezasTurno / objetivoTurno) * 100)) : 0;
 
   const totalDefectosTurno = defectosEnsamble
     .filter((d) => d.id_linea === sesion.linea.id && d.id_turno === sesion.turno.id)
@@ -133,7 +173,7 @@ export default function EnsambleStation() {
               OBJETIVO DEL TURNO:
             </span>
             <div style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-main)' }}>
-              {totalPiezasTurno} / 100 PZAS
+              {totalPiezasTurno} / {textoObjetivo} PZAS
             </div>
           </div>
         </div>
@@ -152,7 +192,7 @@ export default function EnsambleStation() {
               fontWeight: 700,
             }}
           >
-            [{mensaje.tipo === 'ok' ? 'SUCCESS' : 'ERROR'}] {mensaje.texto}
+            [{mensaje.tipo === 'ok' ? 'ÉXITO' : 'ERROR'}] {mensaje.texto}
           </div>
         )}
 
@@ -199,7 +239,7 @@ export default function EnsambleStation() {
             <div className="panel-header">
               <span className="panel-title">UNIDADES ENSAMBLADAS · {sesion.turno.nombre_turno.toUpperCase()}</span>
               <span className="badge badge-accent">
-                {totalPiezasTurno} ENSAMBLADAS · OBJ: 100 · {totalDefectosTurno} CON DEFECTO · SEMANA 39
+                {totalPiezasTurno} ENSAMBLADAS · OBJ: {textoObjetivo} · {totalDefectosTurno} CON DEFECTO
               </span>
             </div>
             {/* BARRA DE FILTROS (SPEC ORIGINAL) */}
@@ -357,7 +397,15 @@ export default function EnsambleStation() {
           <div className="panel">
             <div className="panel-header">
               <span className="panel-title">REGISTRAR ENSAMBLE (P-11, P-14, F-03)</span>
-              <span className="badge badge-accent">BATCH_COUNT</span>
+              <span className="badge badge-accent">CONTEO POR LOTE</span>
+              {/* DOC-03: reporte en CSV (Excel) */}
+              <span style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', fontSize: '0.7rem' }}>
+                <input type="date" className="form-input" style={{ height: '1.9rem', width: '9.5rem' }} value={exportDesde} onChange={(e) => setExportDesde(e.target.value)} />
+                <input type="date" className="form-input" style={{ height: '1.9rem', width: '9.5rem' }} value={exportHasta} onChange={(e) => setExportHasta(e.target.value)} />
+                <button type="button" onClick={() => void exportarEnsamble()} className="btn btn-carbon" style={{ height: '1.9rem', fontSize: '0.68rem' }}>
+                  EXPORTAR CSV
+                </button>
+              </span>
             </div>
             <div className="panel-body">
               <form onSubmit={handleGuardarRegistro} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -368,9 +416,10 @@ export default function EnsambleStation() {
                     value={ordenActiva?.id || ordenSeleccionadaId}
                     onChange={(e) => setOrdenSeleccionadaId(Number(e.target.value))}
                   >
-                    {ordenes.map((ord) => (
+                    {ordenesLinea.length === 0 && <option value={0}>Sin órdenes asignadas a esta línea</option>}
+                    {ordenesLinea.map((ord) => (
                       <option key={ord.id} value={ord.id}>
-                        {ord.folio} - {ord.modelo_nombre} ({ord.color_nombre}) [{ord.cliente_nombre}] {ord.id_linea_asignada ? `(L${ord.id_linea_asignada})` : '(Sin línea)'}
+                        {ord.folio} - {ord.modelo_nombre} ({ord.color_nombre}) [{ord.cliente_nombre}] {`(L${ord.id_linea_asignada})`}
                       </option>
                     ))}
                   </select>
@@ -498,14 +547,14 @@ export default function EnsambleStation() {
                       UNIDADES ENSAMBLADAS · {turnoForm.toUpperCase()}
                     </span>
                     <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: '1rem' }}>
-                      {totalPiezasTurno} / 100
+                      {totalPiezasTurno} / {textoObjetivo}
                     </span>
                   </div>
                   <div style={{ height: '10px', background: '#191919', border: '1px solid var(--border-default)', overflow: 'hidden' }}>
                     <div
                       style={{
                         height: '100%',
-                        width: `${Math.min(100, totalPiezasTurno)}%`,
+                        width: `${avanceObjetivo}%`,
                         background: 'var(--accent)',
                       }}
                     />

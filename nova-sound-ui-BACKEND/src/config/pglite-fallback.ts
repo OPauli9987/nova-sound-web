@@ -126,5 +126,11 @@ export async function initPgliteFallback(): Promise<void> {
     `);
     console.log('✓ Conectado a PostgreSQL embebido local (PGlite) en .pglite_data.');
   }
+
+  // Correcciones de la auditoría: migración idempotente, se aplica en cada arranque
+  const migracion = path.resolve(process.cwd(), '../database/migracion_correcciones.sql');
+  if (fs.existsSync(migracion)) {
+    await pg.exec(fs.readFileSync(migracion, 'utf8'));
+  }
 }
 
