@@ -32,6 +32,30 @@ export default function Inicio() {
   const enRetencion = distribucion?.en_retencion ?? unidades.filter((u) => u.id_estado_calidad === 3).length;
   const cajasCerradas = cajas.filter((c) => c.estado === 'Cerrada').length;
 
+  // Estado real de cada línea según su orden vigente (no según quién inició sesión en ella)
+  const ESTADOS_VIGENTES = ['En Proceso', 'En Producción', 'Pausada', 'Asignada'];
+  const ordenVigenteDeLinea = (idLinea: number) => {
+    const delaLinea = ordenes.filter((o) => o.id_linea_asignada === idLinea && ESTADOS_VIGENTES.includes(o.estado));
+    const enProduccion = (o: (typeof ordenes)[number]) => o.estado === 'En Proceso' || o.estado === 'En Producción';
+    const pendientePorEnsamblar = (o: (typeof ordenes)[number]) => (o.piezas_ensambladas || 0) < o.cantidad;
+    const masReciente = (lista: typeof ordenes) => [...lista].sort((x, y) => y.id - x.id)[0];
+    // Prioridad: la que está ensamblando ahora → pausada → asignada que aún no inicia →
+    // y solo si no hay nada más, la que ya terminó de ensamblar (sigue en pruebas, empaque, etc.)
+    return (
+      masReciente(delaLinea.filter((o) => enProduccion(o) && pendientePorEnsamblar(o))) ||
+      masReciente(delaLinea.filter((o) => o.estado === 'Pausada')) ||
+      masReciente(delaLinea.filter((o) => o.estado === 'Asignada')) ||
+      masReciente(delaLinea)
+    );
+  };
+  const estadoDeLinea = (o?: (typeof ordenes)[number]) => {
+    if (!o) return { texto: 'LIBRE', clase: 'badge-dark' };
+    if (o.estado === 'Pausada') return { texto: 'PAUSADA', clase: 'badge-warn' };
+    if (o.estado === 'Asignada') return { texto: 'ASIGNADA', clase: 'badge-accent' };
+    if ((o.piezas_ensambladas || 0) >= o.cantidad) return { texto: 'ENSAMBLE COMPLETO', clase: 'badge-ok' };
+    return { texto: 'EN PRODUCCIÓN', clase: 'badge-ok' };
+  };
+
   return (
     <div className="station-container">
       {/* HEADER INDUSTRIAL */}
@@ -104,8 +128,9 @@ export default function Inicio() {
           <div className="panel-body">
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '1.25rem' }}>
               {[1, 2, 3].map((num) => {
-                const ordAsignada = ordenes.find((o) => o.id_linea_asignada === num);
+                const ordAsignada = ordenVigenteDeLinea(num);
                 const esActiva = sesion.linea.id === num;
+                const estadoLinea = estadoDeLinea(ordAsignada);
                 return (
                   <div
                     key={num}
@@ -122,10 +147,13 @@ export default function Inicio() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontFamily: 'var(--font-display)', fontWeight: 800, fontSize: '1.2rem', color: 'var(--text-main)' }}>
                         LÍNEA 0{num}
+                        {esActiva && (
+                          <span style={{ marginLeft: '0.6rem', fontSize: '0.65rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', fontWeight: 700 }}>
+                            TU LÍNEA
+                          </span>
+                        )}
                       </span>
-                      <span className={`badge ${esActiva ? 'badge-accent' : 'badge-dark'}`}>
-                        {esActiva ? 'SELECCIONADA' : 'DISPONIBLE'}
-                      </span>
+                      <span className={`badge ${estadoLinea.clase}`}>{estadoLinea.texto}</span>
                     </div>
 
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-main)', lineHeight: 1.6 }}>

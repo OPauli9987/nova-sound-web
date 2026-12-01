@@ -108,8 +108,8 @@ export class EnsambleService {
     }
   }
 
-  async getHistorialReciente(idLinea?: number) {
-    return this.repo.getHistorialReciente(idLinea);
+  async getHistorialReciente(idLinea?: number, limit = 20) {
+    return this.repo.getHistorialReciente(idLinea, limit);
   }
 
   async getDefectosRecientes(idLinea?: number, limit = 50) {

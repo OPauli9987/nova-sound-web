@@ -833,6 +833,63 @@ export class ReportesController {
     }
   }
 
+  // RF-05: editar la cantidad de un objetivo (RNF-04: queda en bitácora con antes y después)
+  static async actualizarObjetivo(req: Request, res: Response) {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'El objetivo indicado no es válido.' });
+      const parsed = z
+        .object({ cantidad_objetivo: z.number({ error: 'La cantidad objetivo es obligatoria' }).int().positive('La cantidad objetivo debe ser mayor a 0') })
+        .safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+
+      const anterior = await reportesRepo.getObjetivoById(id);
+      if (!anterior) return res.status(404).json({ error: 'El objetivo indicado no existe.' });
+      const obj = await reportesRepo.actualizarCantidadObjetivo(id, parsed.data.cantidad_objetivo);
+      await registrarAuditoria(pool, {
+        id_usuario: actorId(req),
+        modulo: 'Órdenes',
+        accion: 'Cambio de objetivo de producción',
+        entidad: 'objetivos',
+        id_registro: id,
+        antes: { cantidad_objetivo: Number(anterior.cantidad_objetivo) },
+        despues: { cantidad_objetivo: parsed.data.cantidad_objetivo },
+        motivo: typeof req.body.motivo === 'string' && req.body.motivo.trim() ? req.body.motivo.trim() : 'Corrección de objetivo (RF-05)',
+      });
+      res.json({ ok: true, mensaje: 'Objetivo de producción actualizado.', data: obj });
+    } catch (err: any) {
+      responderError(res, err);
+    }
+  }
+
+  static async eliminarObjetivo(req: Request, res: Response) {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'El objetivo indicado no es válido.' });
+      const anterior = await reportesRepo.getObjetivoById(id);
+      if (!anterior) return res.status(404).json({ error: 'El objetivo indicado no existe.' });
+      await reportesRepo.eliminarObjetivo(id);
+      await registrarAuditoria(pool, {
+        id_usuario: actorId(req),
+        modulo: 'Órdenes',
+        accion: 'Baja de objetivo de producción',
+        entidad: 'objetivos',
+        id_registro: id,
+        antes: {
+          fecha: String(anterior.fecha).substring(0, 10),
+          id_turno: Number(anterior.id_turno),
+          id_linea: Number(anterior.id_linea),
+          id_modelo: Number(anterior.id_modelo),
+          cantidad_objetivo: Number(anterior.cantidad_objetivo),
+        },
+        motivo: typeof req.query.motivo === 'string' && req.query.motivo.trim() ? req.query.motivo.trim() : 'Objetivo eliminado (RF-05)',
+      });
+      res.json({ ok: true, mensaje: 'Objetivo de producción eliminado.' });
+    } catch (err: any) {
+      responderError(res, err);
+    }
+  }
+
   static async getDistribucionCalidad(req: Request, res: Response) {
     try {
       const agrupar = String(req.query.agrupar_por || '');

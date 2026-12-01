@@ -164,11 +164,14 @@ export interface ConteoEnsamble {
   id_turno: number;
   id_operador: number;
   cantidad: number;
+  // Piezas de este registro marcadas con defecto (suma de sus defectos); 0 = todo bien
+  piezas_defecto?: number;
   fecha_hora: string;
 }
 
 export interface DefectoEnsamble {
   id: number;
+  id_ensamble?: number;
   id_orden: number;
   id_linea: number;
   id_turno: number;

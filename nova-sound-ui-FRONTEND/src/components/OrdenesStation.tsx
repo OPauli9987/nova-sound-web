@@ -3,6 +3,7 @@ import { usePlanta, CATALOGO_CLIENTES, CATALOGO_MODELOS, CATALOGO_COLORES, CATAL
 import type { Orden } from '../types/database';
 import ObjetivosPanel from './common/ObjetivosPanel';
 import { ordenesHistorialApi } from '../services/apiClient';
+import { hoyLocal, sumarDias, aFechaHoraLocal } from '../utils/fechas';
 
 function generarSiguienteFolio(lista: Orden[]): string {
   let maxNum = 100;
@@ -29,8 +30,9 @@ export default function OrdenesStation() {
   const [idModelo, setIdModelo] = useState(CATALOGO_MODELOS[0].id);
   const [idColor, setIdColor] = useState(CATALOGO_COLORES[0].id);
   const [cantidad, setCantidad] = useState(100);
-  const [fechaInicio, setFechaInicio] = useState('2026-11-16');
-  const [fechaCompromiso, setFechaCompromiso] = useState('2026-11-20');
+  // La fecha de inicio es siempre el día en que se crea la orden: no se captura
+  const fechaInicio = hoyLocal();
+  const [fechaCompromiso, setFechaCompromiso] = useState(() => sumarDias(hoyLocal(), 7));
   const [lineaFormId, setLineaFormId] = useState<number>(CATALOGO_LINEAS[0].id);
   const [prioridad, setPrioridad] = useState<'Normal' | 'Alta' | 'Urgente'>('Normal');
   const [observacionesForm, setObservacionesForm] = useState('');
@@ -89,8 +91,7 @@ export default function OrdenesStation() {
     setIdModelo(CATALOGO_MODELOS[0].id);
     setIdColor(CATALOGO_COLORES[0].id);
     setCantidad(100);
-    setFechaInicio('2026-11-16');
-    setFechaCompromiso('2026-11-20');
+    setFechaCompromiso(sumarDias(hoyLocal(), 7));
     setLineaFormId(CATALOGO_LINEAS[0].id);
     setPrioridad('Normal');
     setObservacionesForm('');
@@ -105,7 +106,7 @@ export default function OrdenesStation() {
     setIdModelo(ordenSeleccionada.id_modelo);
     setIdColor(ordenSeleccionada.id_color);
     setCantidad(ordenSeleccionada.cantidad);
-    setFechaCompromiso(ordenSeleccionada.fecha_compromiso || '2026-11-20');
+    setFechaCompromiso(ordenSeleccionada.fecha_compromiso || sumarDias(hoyLocal(), 7));
     setLineaFormId(ordenSeleccionada.id_linea_asignada || CATALOGO_LINEAS[0].id);
     folioInputRef.current?.focus();
     setMensaje({ tipo: 'ok', texto: `Orden ${ordenSeleccionada.folio} cargada en el panel para edición` });
@@ -535,12 +536,14 @@ export default function OrdenesStation() {
                     />
                   </div>
                   <div className="form-group">
-                    <label className="form-label">FECHA DE INICIO</label>
+                    <label className="form-label">FECHA DE INICIO (HOY)</label>
                     <input
                       type="date"
                       className="form-input"
                       value={fechaInicio}
-                      onChange={(e) => setFechaInicio(e.target.value)}
+                      readOnly
+                      disabled
+                      title="La fecha de inicio es el día en que se crea la orden"
                     />
                   </div>
                 </div>
@@ -550,6 +553,7 @@ export default function OrdenesStation() {
                   <input
                     type="date"
                     required
+                    min={fechaInicio}
                     className="form-input"
                     value={fechaCompromiso}
                     onChange={(e) => setFechaCompromiso(e.target.value)}
@@ -652,7 +656,7 @@ export default function OrdenesStation() {
       {/* MODAL DETALLE DE ORDEN (SOLO LECTURA) */}
       {modalDetalle && ordenSeleccionada && (
         <div className="modal-overlay">
-          <div className="modal-content">
+          <div className="modal-content" style={{ maxWidth: '860px', maxHeight: '90vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <span className="station-title" style={{ fontSize: '1.15rem' }}>
                 DETALLE DE ORDEN · {ordenSeleccionada.folio}
@@ -671,7 +675,8 @@ export default function OrdenesStation() {
               <div><strong>Fecha compromiso:</strong> {ordenSeleccionada.fecha_compromiso || '--'}</div>
             </div>
             {/* RF-03: avance por etapa y faltantes */}
-            <table className="tech-table" style={{ marginTop: '1rem' }}>
+            <div className="table-container" style={{ marginTop: '1rem' }}>
+            <table className="tech-table" style={{ width: '100%', minWidth: '640px' }}>
               <thead>
                 <tr>
                   <th>CANTIDAD</th>
@@ -695,6 +700,7 @@ export default function OrdenesStation() {
                 </tr>
               </tbody>
             </table>
+            </div>
             {/* DOC-02: línea de tiempo de la orden */}
             <LineaTiempoOrden idOrden={ordenSeleccionada.id} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', fontSize: '0.85rem', marginTop: '0.75rem' }}>
@@ -779,11 +785,11 @@ function LineaTiempoOrden({ idOrden }: { idOrden: number }) {
   return (
     <div style={{ marginTop: '1rem' }}>
       <strong style={{ fontSize: '0.8rem' }}>LÍNEA DE TIEMPO</strong>
-      <ul style={{ margin: '0.4rem 0 0 1rem', fontSize: '0.78rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+      <ul style={{ margin: '0.4rem 0 0 1.25rem', padding: 0, fontSize: '0.78rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', lineHeight: 1.45 }}>
         {eventos.length === 0 && <li style={{ color: 'var(--text-muted)' }}>Sin eventos registrados</li>}
         {eventos.map((e) => (
           <li key={e.id}>
-            <span style={{ fontFamily: 'var(--font-mono)' }}>{String(e.fecha_hora).replace('T', ' ').substring(0, 16)}</span> · <strong>{e.accion}</strong>
+            <span style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>{aFechaHoraLocal(e.fecha_hora).substring(0, 16)}</span> · <strong>{e.accion}</strong>
             {e.estado_anterior || e.estado_nuevo ? ` (${e.estado_anterior ?? '—'} → ${e.estado_nuevo ?? '—'})` : ''} · {e.usuario_nombre}
             {e.comentario ? ` — ${e.comentario}` : ''}
           </li>

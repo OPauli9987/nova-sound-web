@@ -1,12 +1,24 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { EnsambleService } from '../services/ensamble.service.js';
-import { actorId, lineaTurnoSesion } from '../middlewares/auth.middleware.js';
+import { actorId, lineaTurnoSesion, permisosDeRol } from '../middlewares/auth.middleware.js';
 import { EnsambleRepository } from '../repositories/ensamble.repository.js';
 import { esFechaValida } from '../utils/errores.js';
 import { responderError } from '../utils/errores.js';
 
 const service = new EnsambleService();
+
+// Quien registra ensamble (Operador, Líder) solo ve la línea de su sesión; los roles de consulta
+// (Subgerente, Gerente...) pueden pedir una línea con ?id_linea= o ver todas.
+async function lineaVisible(req: Request): Promise<number | undefined> {
+  const pedida = req.query.id_linea ? Number(req.query.id_linea) : undefined;
+  const u = req.usuario;
+  if (u?.id_linea) {
+    const permisos = await permisosDeRol(u.id_rol);
+    if (permisos.includes('ENSAMBLE_REGISTRAR')) return u.id_linea;
+  }
+  return pedida;
+}
 
 // RF-04 / D5: operador, línea y turno salen de la sesión; si el cuerpo los trae, se ignoran
 const conteoSchema = z.object({
@@ -74,8 +86,7 @@ export class EnsambleController {
 
   static async getRecientes(req: Request, res: Response) {
     try {
-      const idLinea = req.query.id_linea ? Number(req.query.id_linea) : undefined;
-      const data = await service.getHistorialReciente(idLinea);
+      const data = await service.getHistorialReciente(await lineaVisible(req), 100);
       res.json(data);
     } catch (err: any) {
       responderError(res, err);
@@ -84,9 +95,8 @@ export class EnsambleController {
 
   static async getDefectos(req: Request, res: Response) {
     try {
-      const idLinea = req.query.id_linea ? Number(req.query.id_linea) : undefined;
       const limit = req.query.limit ? Number(req.query.limit) : 50;
-      const data = await service.getDefectosRecientes(idLinea, limit);
+      const data = await service.getDefectosRecientes(await lineaVisible(req), limit);
       res.json(data);
     } catch (err: any) {
       responderError(res, err);

@@ -107,7 +107,8 @@ export class EnsambleRepository {
              col.nombre_color,
              u.nombre_completo as nombre_operador,
              l.nombre_linea,
-             t.nombre_turno
+             t.nombre_turno,
+             COALESCE(d.piezas_defecto, 0) AS piezas_defecto
       FROM ensamble e
       JOIN ordenes o ON e.id_orden = o.id
       JOIN modelos m ON o.id_modelo = m.id
@@ -115,6 +116,11 @@ export class EnsambleRepository {
       JOIN usuarios u ON e.id_operador = u.id
       JOIN lineas l ON e.id_linea = l.id
       JOIN turnos t ON e.id_turno = t.id
+      LEFT JOIN (
+        SELECT id_ensamble, SUM(cantidad)::int AS piezas_defecto
+        FROM defectos_ensamble
+        GROUP BY id_ensamble
+      ) d ON d.id_ensamble = e.id
     `;
 
     const params: any[] = [];

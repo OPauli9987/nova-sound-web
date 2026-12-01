@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { usePlanta, CATALOGO_DEFECTOS_OFICIALES } from '../context/PlantaContext';
+import { usePlanta, CATALOGO_DEFECTOS_OFICIALES, CATALOGO_TURNOS, CATALOGO_LINEAS } from '../context/PlantaContext';
 import { aQuery, descargarArchivo, reportesApi } from '../services/apiClient';
+import { utcTextoALocal } from '../utils/fechas';
 
 // Fecha de la BD (UTC), la misma con la que se guardan los objetivos y el ensamble
 const hoyUtc = () => new Date().toISOString().split('T')[0];
@@ -17,31 +18,39 @@ export default function EnsambleStation() {
   } = usePlanta();
   const puedeOperar = tienePermiso('ENSAMBLE_REGISTRAR');
 
-  // F-02: solo órdenes asignadas a la línea de la sesión que admiten producción
+  // F-02: solo órdenes asignadas a la línea de la sesión que admiten producción.
+  // Una orden que ya ensambló todas sus piezas no se ofrece aquí (el backend tampoco la admite);
+  // sigue su camino en Pruebas, Empaque y Embarque.
   const ordenesLinea = ordenes.filter(
-    (o) => o.id_linea_asignada === sesion.linea.id && o.estado !== 'Cancelada' && o.estado !== 'Completada'
+    (o) =>
+      o.id_linea_asignada === sesion.linea.id &&
+      o.estado !== 'Cancelada' &&
+      o.estado !== 'Completada' &&
+      (o.piezas_ensambladas || 0) < o.cantidad
   );
   const [ordenSeleccionadaId, setOrdenSeleccionadaId] = useState<number>(ordenesLinea[0]?.id || 0);
   const [cantidadPiezas, setCantidadPiezas] = useState<number>(10);
-  const [turnoForm, setTurnoForm] = useState<string>(sesion.turno.nombre_turno || 'Turno A');
   const [marcarConDefecto, setMarcarConDefecto] = useState<boolean>(false);
   const [defectoId, setDefectoId] = useState<number>(1);
   const [cantidadDefectos, setCantidadDefectos] = useState<number>(1);
   const [obsDefecto, setObsDefecto] = useState<string>('');
   const [busqueda, setBusqueda] = useState<string>('');
   const [filtroEstado, setFiltroEstado] = useState<string>('Todos');
+  // Quien registra ensamble solo ve su línea; los roles de consulta pueden elegir una o todas
+  const [filtroLinea, setFiltroLinea] = useState<string>('todas');
   const [registroSeleccionadoId, setRegistroSeleccionadoId] = useState<number | null>(conteosEnsamble[0]?.id ?? null);
-  const [registrosOcultosLocal, setRegistrosOcultosLocal] = useState<number[]>([]);
   const [modalDetalle, setModalDetalle] = useState<boolean>(false);
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
   const cantidadInputRef = useRef<HTMLInputElement>(null);
 
   const ordenActiva = ordenesLinea.find((o) => o.id === ordenSeleccionadaId) || ordenesLinea[0];
+  const nombreTurno = (idTurno: number) => CATALOGO_TURNOS.find((t) => t.id === idTurno)?.nombre_turno || `Turno ${idTurno}`;
 
   // Totales de la línea y turno actuales (solo lo de hoy)
-  const totalPiezasTurno = conteosEnsamble
-    .filter((c) => c.id_linea === sesion.linea.id && c.id_turno === sesion.turno.id && c.fecha_hora.substring(0, 10) === hoyUtc())
-    .reduce((sum, c) => sum + c.cantidad, 0);
+  const conteosTurnoHoy = conteosEnsamble.filter(
+    (c) => c.id_linea === sesion.linea.id && c.id_turno === sesion.turno.id && c.fecha_hora.substring(0, 10) === hoyUtc()
+  );
+  const totalPiezasTurno = conteosTurnoHoy.reduce((sum, c) => sum + c.cantidad, 0);
 
   // RF-05 / RF-06: objetivo real del turno y la línea (suma de modelos), definido en Órdenes
   const [objetivoTurno, setObjetivoTurno] = useState<number | null>(null);
@@ -75,29 +84,29 @@ export default function EnsambleStation() {
     URL.revokeObjectURL(url);
   };
   const textoObjetivo = objetivoTurno === null ? 'sin objetivo' : String(objetivoTurno);
-  const avanceObjetivo = objetivoTurno ? Math.min(100, Math.round((totalPiezasTurno / objetivoTurno) * 100)) : 0;
 
-  const totalDefectosTurno = defectosEnsamble
-    .filter((d) => d.id_linea === sesion.linea.id && d.id_turno === sesion.turno.id)
-    .reduce((sum, d) => sum + d.cantidad, 0);
+  // Piezas con defecto de los registros de hoy en este turno y línea
+  const totalDefectosTurno = conteosTurnoHoy.reduce((sum, c) => sum + (c.piezas_defecto ?? 0), 0);
 
   const conteosFiltrados = conteosEnsamble
-    .filter((c) => !registrosOcultosLocal.includes(c.id))
     .map((c) => {
       const ord = ordenes.find((o) => o.id === c.id_orden);
-      const tieneDefecto = defectosEnsamble.some((d) => d.id_orden === c.id_orden && d.id_turno === c.id_turno);
+      // El estado sale de los defectos de ESTE registro, no de otros registros de la misma orden
+      const defectuosas = c.piezas_defecto ?? 0;
       return {
         ...c,
         folio: ord?.folio || `ORD-${c.id_orden}`,
         modelo: ord?.modelo_nombre || '--',
-        estadoLabel: tieneDefecto ? 'Con defecto' : 'Ensamblada',
+        defectuosas,
+        estadoLabel: defectuosas > 0 ? 'Con defecto' : 'Bien',
       };
     })
     .filter((item) => {
       const q = busqueda.trim().toLowerCase();
       const matchTexto = !q || item.folio.toLowerCase().includes(q) || item.modelo.toLowerCase().includes(q);
       const matchEstado = filtroEstado === 'Todos' || item.estadoLabel === filtroEstado;
-      return matchTexto && matchEstado;
+      const matchLinea = puedeOperar ? item.id_linea === sesion.linea.id : filtroLinea === 'todas' || item.id_linea === Number(filtroLinea);
+      return matchTexto && matchEstado && matchLinea;
     });
 
   const registroSeleccionado =
@@ -120,6 +129,10 @@ export default function EnsambleStation() {
       setMensaje({ tipo: 'err', texto: 'Seleccione una orden válida' });
       return;
     }
+    if (marcarConDefecto && cantidadDefectos > cantidadPiezas) {
+      setMensaje({ tipo: 'err', texto: 'Las piezas con defecto no pueden ser más que las piezas ensambladas en este registro.' });
+      return;
+    }
     const res = await registrarConteoEnsamble(ordenActiva.id, cantidadPiezas);
     if (!res.ok) {
       setMensaje({ tipo: 'err', texto: res.error || 'Error al registrar conteo' });
@@ -139,17 +152,6 @@ export default function EnsambleStation() {
       setMarcarConDefecto(false);
     } else {
       setMensaje({ tipo: 'ok', texto: `Conteo registrado: +${cantidadPiezas} piezas en orden ${ordenActiva.folio}` });
-    }
-  };
-
-  const handleRegistrarDefectoSolo = async () => {
-    if (!ordenActiva) return;
-    const res = await registrarDefectoEnsamble(ordenActiva.id, defectoId, cantidadDefectos, obsDefecto);
-    if (res.ok) {
-      setMensaje({ tipo: 'ok', texto: `Defecto de ensamble registrado correctamente en ${ordenActiva.folio}` });
-      setObsDefecto('');
-    } else {
-      setMensaje({ tipo: 'err', texto: res.error || 'Error al registrar defecto' });
     }
   };
 
@@ -262,16 +264,34 @@ export default function EnsambleStation() {
                 value={busqueda}
                 onChange={(e) => setBusqueda(e.target.value)}
               />
-              <select
-                className="form-select"
-                style={{ height: '36px', fontSize: '0.82rem', minWidth: '130px' }}
-                value={filtroEstado}
-                onChange={(e) => setFiltroEstado(e.target.value)}
-              >
-                <option value="Todos">Estado: Todos</option>
-                <option value="Ensamblada">Ensamblada</option>
-                <option value="Con defecto">Con defecto</option>
-              </select>
+              {/* Estado y Línea comparten el mismo renglón (la mitad cada uno); la línea solo la eligen los roles de consulta */}
+              <div style={{ display: 'flex', gap: '0.75rem', flex: '1 1 280px', minWidth: 0 }}>
+                <select
+                  className="form-select"
+                  style={{ height: '36px', fontSize: '0.82rem', flex: 1, minWidth: 0 }}
+                  value={filtroEstado}
+                  onChange={(e) => setFiltroEstado(e.target.value)}
+                >
+                  <option value="Todos">Estado: Todos</option>
+                  <option value="Bien">Bien</option>
+                  <option value="Con defecto">Con defecto</option>
+                </select>
+                {!puedeOperar && (
+                  <select
+                    className="form-select"
+                    style={{ height: '36px', fontSize: '0.82rem', flex: 1, minWidth: 0 }}
+                    value={filtroLinea}
+                    onChange={(e) => setFiltroLinea(e.target.value)}
+                  >
+                    <option value="todas">Línea: Todas</option>
+                    {CATALOGO_LINEAS.map((l) => (
+                      <option key={l.id} value={String(l.id)}>
+                        Línea: {l.nombre_linea}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={!puedeOperar}
@@ -294,12 +314,13 @@ export default function EnsambleStation() {
                       <th>CANT.</th>
                       <th>HORA</th>
                       <th>ESTADO</th>
+                      <th>DEFECTUOSAS</th>
                     </tr>
                   </thead>
                   <tbody>
                     {conteosFiltrados.length === 0 ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '1.5rem' }}>
+                        <td colSpan={8} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '1.5rem' }}>
                           [SIN REGISTROS EN EL TURNO CON ESE FILTRO]
                         </td>
                       </tr>
@@ -319,14 +340,17 @@ export default function EnsambleStation() {
                               {c.folio}
                             </td>
                             <td>{c.modelo}</td>
-                            <td>L{c.id_linea} / T{c.id_turno}</td>
+                            <td>L{c.id_linea} / {nombreTurno(c.id_turno)}</td>
                             <td>{sesion.usuario.nombre_completo}</td>
                             <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 800 }}>+{c.cantidad}</td>
-                            <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem' }}>{c.fecha_hora}</td>
+                            <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem' }}>{utcTextoALocal(c.fecha_hora)}</td>
                             <td>
                               <span className={`badge ${c.estadoLabel === 'Con defecto' ? 'badge-warn' : 'badge-ok'}`}>
                                 {c.estadoLabel}
                               </span>
+                            </td>
+                            <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>
+                              {c.defectuosas === 0 ? 'Ninguno' : `${c.defectuosas} pzas`}
                             </td>
                           </tr>
                         );
@@ -369,24 +393,12 @@ export default function EnsambleStation() {
                         setOrdenSeleccionadaId(registroSeleccionado.id_orden);
                       }
                       setMarcarConDefecto(true);
+                      cantidadInputRef.current?.focus();
                     }}
                     className="btn btn-outline"
                     style={{ height: '1.9rem', padding: '0 0.65rem', fontSize: '0.7rem' }}
                   >
                     MARCAR DEFECTO
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!registroSeleccionado || !puedeOperar}
-                    onClick={() => {
-                      if (!registroSeleccionado) return;
-                      setRegistrosOcultosLocal((prev) => [...prev, registroSeleccionado.id]);
-                      setMensaje({ tipo: 'ok', texto: `Registro #${registroSeleccionado.id} retirado de vista` });
-                    }}
-                    className="btn btn-danger"
-                    style={{ height: '1.9rem', padding: '0 0.65rem', fontSize: '0.7rem' }}
-                  >
-                    ELIMINAR
                   </button>
                 </div>
               </div>
@@ -399,8 +411,10 @@ export default function EnsambleStation() {
               <span className="panel-title">REGISTRAR ENSAMBLE (P-11, P-14, F-03)</span>
               <span className="badge badge-accent">CONTEO POR LOTE</span>
               {/* DOC-03: reporte en CSV (Excel) */}
-              <span style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', fontSize: '0.7rem' }}>
+              <span style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', fontSize: '0.7rem' }} title="Rango de fechas del reporte CSV; no afecta la tabla ni el registro">
+                <span style={{ fontWeight: 700 }}>REPORTE DEL</span>
                 <input type="date" className="form-input" style={{ height: '1.9rem', width: '9.5rem' }} value={exportDesde} onChange={(e) => setExportDesde(e.target.value)} />
+                <span style={{ fontWeight: 700 }}>AL</span>
                 <input type="date" className="form-input" style={{ height: '1.9rem', width: '9.5rem' }} value={exportHasta} onChange={(e) => setExportHasta(e.target.value)} />
                 <button type="button" onClick={() => void exportarEnsamble()} className="btn btn-carbon" style={{ height: '1.9rem', fontSize: '0.68rem' }}>
                   EXPORTAR CSV
@@ -416,7 +430,7 @@ export default function EnsambleStation() {
                     value={ordenActiva?.id || ordenSeleccionadaId}
                     onChange={(e) => setOrdenSeleccionadaId(Number(e.target.value))}
                   >
-                    {ordenesLinea.length === 0 && <option value={0}>Sin órdenes asignadas a esta línea</option>}
+                    {ordenesLinea.length === 0 && <option value={0}>Sin órdenes pendientes de ensamble en esta línea</option>}
                     {ordenesLinea.map((ord) => (
                       <option key={ord.id} value={ord.id}>
                         {ord.folio} - {ord.modelo_nombre} ({ord.color_nombre}) [{ord.cliente_nombre}] {`(L${ord.id_linea_asignada})`}
@@ -443,23 +457,6 @@ export default function EnsambleStation() {
                       className="form-input"
                       value={sesion.usuario.nombre_completo}
                     />
-                  </div>
-                </div>
-
-                <div className="form-group">
-                  <label className="form-label">TURNO</label>
-                  <div style={{ display: 'flex', gap: '1rem', fontSize: '0.8rem', paddingTop: '0.15rem' }}>
-                    {['Turno A', 'Turno B', 'Turno C'].map((t) => (
-                      <label key={t} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-                        <input
-                          type="radio"
-                          name="turno_ensamble_form"
-                          checked={turnoForm === t}
-                          onChange={() => setTurnoForm(t)}
-                        />
-                        {t}
-                      </label>
-                    ))}
                   </div>
                 </div>
 
@@ -526,39 +523,9 @@ export default function EnsambleStation() {
                             onChange={(e) => setCantidadDefectos(Number(e.target.value))}
                           />
                         </div>
-                        <button
-                          type="button"
-                          disabled={!puedeOperar}
-                          onClick={handleRegistrarDefectoSolo}
-                          className="btn btn-danger"
-                          style={{ height: '2.4rem', fontSize: '0.72rem' }}
-                        >
-                          SOLO DEFECTO
-                        </button>
                       </div>
                     </div>
                   )}
-                </div>
-
-                {/* PROGRESO DEL TURNO (SPEC ORIGINAL) */}
-                <div style={{ border: '1px solid var(--border-default)', padding: '0.75rem', background: 'var(--bg-surface-elevated)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
-                    <span style={{ fontSize: '0.72rem', fontFamily: 'var(--font-mono)', fontWeight: 700 }}>
-                      UNIDADES ENSAMBLADAS · {turnoForm.toUpperCase()}
-                    </span>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: '1rem' }}>
-                      {totalPiezasTurno} / {textoObjetivo}
-                    </span>
-                  </div>
-                  <div style={{ height: '10px', background: '#191919', border: '1px solid var(--border-default)', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        height: '100%',
-                        width: `${avanceObjetivo}%`,
-                        background: 'var(--accent)',
-                      }}
-                    />
-                  </div>
                 </div>
 
                 <div className="form-group">
@@ -602,10 +569,30 @@ export default function EnsambleStation() {
               <div><strong>Modelo:</strong> {registroSeleccionado.modelo}</div>
               <div><strong>Estado:</strong> {registroSeleccionado.estadoLabel}</div>
               <div><strong>Cantidad:</strong> +{registroSeleccionado.cantidad} piezas</div>
-              <div><strong>Línea / Turno:</strong> Línea {registroSeleccionado.id_linea} / Turno {registroSeleccionado.id_turno}</div>
-              <div><strong>Hora registro:</strong> {registroSeleccionado.fecha_hora}</div>
+              <div>
+                <strong>Piezas con defecto:</strong>{' '}
+                {registroSeleccionado.defectuosas === 0
+                  ? 'Ninguna'
+                  : `${registroSeleccionado.defectuosas} de ${registroSeleccionado.cantidad} (${Math.round((registroSeleccionado.defectuosas / registroSeleccionado.cantidad) * 100)}%)`}
+              </div>
+              <div><strong>Línea / Turno:</strong> Línea {registroSeleccionado.id_linea} / {nombreTurno(registroSeleccionado.id_turno)}</div>
+              <div><strong>Hora registro:</strong> {utcTextoALocal(registroSeleccionado.fecha_hora)}</div>
               <div><strong>Operador:</strong> {sesion.usuario.nombre_completo}</div>
             </div>
+            {registroSeleccionado.defectuosas > 0 && (
+              <div style={{ marginTop: '0.9rem', fontSize: '0.82rem' }}>
+                <strong>Defectos registrados:</strong>
+                <ul style={{ margin: '0.35rem 0 0 1.25rem', padding: 0 }}>
+                  {defectosEnsamble
+                    .filter((d) => d.id_ensamble === registroSeleccionado.id)
+                    .map((d) => (
+                      <li key={d.id}>
+                        {d.defecto_descripcion || 'Defecto de ensamble'} — {d.cantidad} pza(s){d.observaciones ? ` · ${d.observaciones}` : ''}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
           </div>
         </div>
       )}

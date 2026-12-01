@@ -96,6 +96,8 @@ apiRouter.put('/ordenes/:id', requirePermission('ORDENES_GESTIONAR'), OrdenesCon
 apiRouter.patch('/ordenes/:id/asignar-linea', requirePermission('ORDENES_GESTIONAR'), OrdenesController.asignarLinea);
 apiRouter.get('/objetivos', requireAnyPermission(['REPORTES_CONSULTAR', 'ENSAMBLE_REGISTRAR', 'ORDENES_GESTIONAR']), ReportesController.getObjetivos);
 apiRouter.post('/objetivos', requirePermission('ORDENES_GESTIONAR'), ReportesController.upsertObjetivo);
+apiRouter.put('/objetivos/:id', requirePermission('ORDENES_GESTIONAR'), ReportesController.actualizarObjetivo);
+apiRouter.delete('/objetivos/:id', requirePermission('ORDENES_GESTIONAR'), ReportesController.eliminarObjetivo);
 
 // ==============================================================================
 // 6. EMBARQUES Y LOGÍSTICA (F-10, F-11, Incidente C, RNF-03)

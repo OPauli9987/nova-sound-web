@@ -245,6 +245,7 @@ export const ensambleApi = {
   // DOC-10: basta la orden; el backend liga el defecto a su último conteo
   registrarDefecto: (payload: {
     id_orden: number;
+    id_ensamble?: number;
     id_defecto: number;
     cantidad?: number;
     motivo: string;
@@ -563,6 +564,10 @@ export const reportesApi = {
     apiRequest<ApiRow[]>(`/objetivos${aQuery({ ...f })}`),
   guardarObjetivo: (payload: { fecha: string; id_turno: number; id_linea: number; id_modelo: number; cantidad_objetivo: number }) =>
     apiRequest<ApiRow>('/objetivos', { method: 'POST', body: JSON.stringify(payload) }),
+  actualizarObjetivo: (id: number, payload: { cantidad_objetivo: number; motivo?: string }) =>
+    apiRequest<ApiRow>(`/objetivos/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  eliminarObjetivo: (id: number, motivo?: string) =>
+    apiRequest<ApiRow>(`/objetivos/${id}${motivo ? `?motivo=${encodeURIComponent(motivo)}` : ''}`, { method: 'DELETE' }),
   rutaExportar: (f: FiltrosReporte) => `/reportes/exportar${aQuery({ ...f })}`,
 };
 

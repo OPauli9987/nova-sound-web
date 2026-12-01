@@ -71,6 +71,22 @@ export class ReportesRepository {
     return res.rows[0];
   }
 
+  async getObjetivoById(id: number): Promise<Objetivo | null> {
+    const res = await pool.query('SELECT * FROM objetivos WHERE id = $1', [id]);
+    return res.rows[0] || null;
+  }
+
+  // RF-05: corregir la cantidad de un objetivo ya definido (fecha, turno, línea y modelo no cambian)
+  async actualizarCantidadObjetivo(id: number, cantidad: number): Promise<Objetivo | null> {
+    const res = await pool.query('UPDATE objetivos SET cantidad_objetivo = $2 WHERE id = $1 RETURNING *', [id, cantidad]);
+    return res.rows[0] || null;
+  }
+
+  async eliminarObjetivo(id: number): Promise<boolean> {
+    const res = await pool.query('DELETE FROM objetivos WHERE id = $1', [id]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
   // RF-27 / P-31: Distribución de calidad con Retrabajo y Retención SEPARADOS
   // RF-27: filtro por periodo (fecha de nacimiento de la unidad) · RF-28: agrupación por modelo, línea o turno
   async getDistribucionCalidad(filtros: {
@@ -379,4 +395,3 @@ export class ReportesRepository {
     return res.rows;
   }
 }
-

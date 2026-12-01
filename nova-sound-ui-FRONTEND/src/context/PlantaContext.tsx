@@ -267,7 +267,7 @@ export interface PlantaContextType {
   conteosEnsamble: ConteoEnsamble[];
   defectosEnsamble: DefectoEnsamble[];
   registrarConteoEnsamble: (idOrden: number, cantidad: number) => Promise<{ ok: boolean; error?: string }>;
-  registrarDefectoEnsamble: (idOrden: number, idDefecto: number, cantidad: number, observaciones?: string) => Promise<{ ok: boolean; error?: string }>;
+  registrarDefectoEnsamble: (idOrden: number, idDefecto: number, cantidad: number, observaciones?: string, idEnsamble?: number) => Promise<{ ok: boolean; error?: string }>;
 
   // Pruebas Funcionales (F-04, P-41: Nacimiento oficial de la Serie)
   pruebasFuncionales: PruebaFuncional[];
@@ -716,6 +716,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           id_turno: Number(c.id_turno),
           id_operador: Number(c.id_operador),
           cantidad: Number(c.cantidad),
+          piezas_defecto: Number(c.piezas_defecto || 0),
           fecha_hora: String(c.fecha_hora || c.fecha_registro || '').replace('T', ' ').substring(0, 19),
         }))
       );
@@ -725,6 +726,7 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setDefectosEnsamble(
         defRes.data.map((d: ApiRow) => ({
           id: Number(d.id),
+          id_ensamble: d.id_ensamble === null || d.id_ensamble === undefined ? undefined : Number(d.id_ensamble),
           id_orden: Number(d.id_orden),
           id_linea: Number(d.id_linea),
           id_turno: Number(d.id_turno),
@@ -1411,12 +1413,13 @@ export const PlantaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { ok: true };
   };
 
-  const registrarDefectoEnsamble = async (idOrden: number, idDefecto: number, cantidad: number, observaciones?: string) => {
+  const registrarDefectoEnsamble = async (idOrden: number, idDefecto: number, cantidad: number, observaciones?: string, idEnsamble?: number) => {
     const def = CATALOGO_DEFECTOS_OFICIALES.find((d) => d.id === idDefecto);
 
     // DOC-10: el backend liga el defecto al último conteo de esta misma orden
     const res = await ensambleApi.registrarDefecto({
       id_orden: idOrden,
+      ...(idEnsamble ? { id_ensamble: idEnsamble } : {}),
       id_defecto: idDefecto,
       cantidad,
       motivo: (observaciones && observaciones.trim().length >= 3) ? observaciones.trim() : (def?.descripcion || 'Defecto en ensamble'),

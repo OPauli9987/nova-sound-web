@@ -3,7 +3,11 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const { Pool } = pg;
+const { Pool, types } = pg;
+
+// Las columnas TIMESTAMP (sin zona) se guardan en UTC. Se leen como UTC para que la hora no dependa
+// de la zona horaria del equipo donde corre el backend (antes se desfasaba varias horas en local).
+types.setTypeParser(1114, (valor: string) => new Date(`${valor.replace(' ', 'T')}Z`));
 
 // Soporta tanto DATABASE_URL (estilo Neon / Supabase) como variables individuales
 const isRemoteHost = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost') || Boolean(process.env.DATABASE_URL);
