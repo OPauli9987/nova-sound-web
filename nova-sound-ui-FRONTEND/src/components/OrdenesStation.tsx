@@ -2,6 +2,8 @@ import React, { useEffect, useState, useRef } from 'react';
 import { usePlanta, CATALOGO_CLIENTES, CATALOGO_MODELOS, CATALOGO_COLORES, CATALOGO_LINEAS } from '../context/PlantaContext';
 import type { Orden } from '../types/database';
 import ObjetivosPanel from './common/ObjetivosPanel';
+import Paginacion from './common/Paginacion';
+import { usePaginacion } from '../utils/usePaginacion';
 import { ordenesHistorialApi } from '../services/apiClient';
 import { hoyLocal, sumarDias, aFechaHoraLocal } from '../utils/fechas';
 
@@ -64,6 +66,7 @@ export default function OrdenesStation() {
     const coincideEstado = filtroEstado === 'Todos' || estadoVisible === filtroEstado;
     return coincideTexto && coincideEstado;
   });
+  const paginacion = usePaginacion(ordenesFiltradas, `${busqueda}|${filtroEstado}`);
   const ordenSeleccionada = ordenes.find((o) => o.id === ordenSeleccionadaId) || ordenesFiltradas[0] || null;
 
   const enProceso = ordenes.filter(
@@ -309,7 +312,7 @@ export default function OrdenesStation() {
                         </td>
                       </tr>
                     ) : (
-                      ordenesFiltradas.map((ord) => {
+                      paginacion.visibles.map((ord) => {
                         const seleccionada = ordenSeleccionada?.id === ord.id;
                         return (
                           <tr
@@ -408,6 +411,7 @@ export default function OrdenesStation() {
                   </tbody>
                 </table>
               </div>
+              <Paginacion {...paginacion} />
               {/* PIE DE SELECCIÓN (SPEC ORIGINAL) */}
               <div
                 style={{

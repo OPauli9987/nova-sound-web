@@ -2,6 +2,8 @@ import React, { useEffect, useState, useRef } from 'react';
 import { usePlanta, CATALOGO_DEFECTOS_OFICIALES, CATALOGO_TURNOS, CATALOGO_LINEAS } from '../context/PlantaContext';
 import { aQuery, descargarArchivo, reportesApi } from '../services/apiClient';
 import { utcTextoALocal } from '../utils/fechas';
+import Paginacion from './common/Paginacion';
+import { usePaginacion } from '../utils/usePaginacion';
 
 // Fecha de la BD (UTC), la misma con la que se guardan los objetivos y el ensamble
 const hoyUtc = () => new Date().toISOString().split('T')[0];
@@ -109,6 +111,7 @@ export default function EnsambleStation() {
       return matchTexto && matchEstado && matchLinea;
     });
 
+  const paginacion = usePaginacion(conteosFiltrados, `${busqueda}|${filtroEstado}|${filtroLinea}`);
   const registroSeleccionado =
     conteosFiltrados.find((c) => c.id === registroSeleccionadoId) || conteosFiltrados[0] || null;
 
@@ -325,7 +328,7 @@ export default function EnsambleStation() {
                         </td>
                       </tr>
                     ) : (
-                      conteosFiltrados.map((c) => {
+                      paginacion.visibles.map((c) => {
                         const sel = registroSeleccionado?.id === c.id;
                         return (
                           <tr
@@ -359,6 +362,7 @@ export default function EnsambleStation() {
                   </tbody>
                 </table>
               </div>
+              <Paginacion {...paginacion} />
               {/* PIE DE SELECCIÓN (SPEC ORIGINAL) */}
               <div
                 style={{
