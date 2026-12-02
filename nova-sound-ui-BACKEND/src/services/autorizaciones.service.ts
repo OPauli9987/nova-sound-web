@@ -47,6 +47,17 @@ export class AutorizacionesService {
       if (e.statusCode === 403) throw e;
     }
 
+    // RN-09: solo se solicita reapertura de una caja que está cerrada
+    if (data.tipo === 'REAPERTURA_CAJA') {
+      const caja = await this.cajasRepo.getById(data.id_referencia);
+      if (!caja) {
+        throw errorConEstado(`La caja con ID ${data.id_referencia} no existe.`, 404);
+      }
+      if (caja.estado !== 'Cerrada') {
+        throw errorConEstado(`La caja ${caja.codigo_caja} sigue abierta: no necesita reapertura.`, 400);
+      }
+    }
+
     // RF-08: la corrección de un cierre lleva los valores corregidos que captura el líder
     let datosPropuestos: Record<string, number> | null = null;
     if (data.tipo === 'CORRECCION_CIERRE_TURNO') {
