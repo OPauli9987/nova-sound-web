@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { usePlanta } from '../../context/PlantaContext';
 import { reportesApi, type DistribucionCalidad } from '../../services/apiClient';
+import Paginacion from '../../components/common/Paginacion';
+import { usePaginacion } from '../../utils/usePaginacion';
 
 export default function Inicio() {
   const {
@@ -12,6 +14,10 @@ export default function Inicio() {
     modoMantenimiento,
     tienePermiso,
   } = usePlanta();
+
+  // Las dos listas largas se muestran de 10 en 10
+  const paginacionOrdenes = usePaginacion(ordenes, 'ordenes');
+  const paginacionCierres = usePaginacion(cierresTurno, 'cierres');
 
   // RF-31: con permiso de reportes, las cifras de Calidad salen del backend (todas las unidades, no la muestra cargada)
   const puedeConsultar = tienePermiso('REPORTES_CONSULTAR');
@@ -205,7 +211,7 @@ export default function Inicio() {
                     </tr>
                   </thead>
                   <tbody>
-                    {ordenes.map((ord) => (
+                    {paginacionOrdenes.visibles.map((ord) => (
                       <tr key={ord.id}>
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--carbon-900)' }}>
                           {ord.folio}
@@ -234,6 +240,7 @@ export default function Inicio() {
                   </tbody>
                 </table>
               </div>
+              <Paginacion {...paginacionOrdenes} />
             </div>
           </div>
 
@@ -250,7 +257,7 @@ export default function Inicio() {
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  {cierresTurno.map((c) => (
+                  {paginacionCierres.visibles.map((c) => (
                     <div
                       key={c.id}
                       style={{
@@ -275,6 +282,7 @@ export default function Inicio() {
                   ))}
                 </div>
               )}
+              <Paginacion {...paginacionCierres} />
             </div>
           </div>
         </div>
