@@ -100,9 +100,8 @@ export class UsuariosController {
       if (!nomina || !nombre_completo || !usuario_login || !id_rol) {
         return res.status(400).json({ error: 'Todos los campos son obligatorios.' });
       }
-      // RNF-01c: sin contraseña por defecto
-      if (typeof contrasena !== 'string' || contrasena.trim().length < 8) {
-        return res.status(400).json({ error: 'La contraseña es obligatoria y debe tener al menos 8 caracteres.' });
+      if (typeof contrasena !== 'string' || contrasena.trim().length < 6) {
+        return res.status(400).json({ error: 'La contraseña es obligatoria y debe tener al menos 6 caracteres.' });
       }
 
       // Hashear contraseña con bcrypt (RNF-01c)
@@ -131,7 +130,7 @@ export class UsuariosController {
           nombre_completo: z.string().trim().min(3, 'El nombre debe tener al menos 3 caracteres').optional(),
           usuario_login: z.string().trim().min(3, 'El usuario debe tener al menos 3 caracteres').optional(),
           id_rol: z.number({ error: 'El rol debe ser un número' }).int().min(1, 'Rol no válido').max(9, 'Rol no válido').optional(),
-          contrasena: z.string().trim().min(8, 'La contraseña debe tener al menos 8 caracteres').optional(),
+          contrasena: z.string().trim().min(6, 'La contraseña debe tener al menos 6 caracteres').optional(),
         })
         .strict();
       const parsed = esquema.safeParse(req.body);

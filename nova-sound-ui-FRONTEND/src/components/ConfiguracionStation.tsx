@@ -40,6 +40,32 @@ const CAMPOS_CATALOGO: Record<TipoCatalogo, Array<{ campo: string; etiqueta: str
 
 const formatoFecha = (v: unknown) => String(v ?? '').replace('T', ' ').substring(0, 16);
 
+const PREFIJO_NOMINA_POR_ROL: Record<number, string> = {
+  1: 'NS-OP',
+  2: 'NS-LD',
+  3: 'NS-CA',
+  4: 'NS-AL',
+  5: 'NS-SA',
+  6: 'NS-SP',
+  7: 'NS-GP',
+  8: 'NS-PL',
+  9: 'NS-AD',
+};
+
+function generarNominaPorRol(rolId: number, listaUsuarios: Usuario[]): string {
+  const prefijo = PREFIJO_NOMINA_POR_ROL[rolId] || 'NS-US';
+  let maxNum = 0;
+  for (const u of listaUsuarios) {
+    if (u.nomina.startsWith(`${prefijo}-`)) {
+      const n = parseInt(u.nomina.slice(prefijo.length + 1), 10);
+      if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+    } else if (u.id_rol === rolId) {
+      maxNum = Math.max(maxNum, 1);
+    }
+  }
+  return `${prefijo}-${String(maxNum + 1).padStart(3, '0')}`;
+}
+
 export default function ConfiguracionStation() {
   const {
     modoMantenimiento,
@@ -84,6 +110,8 @@ export default function ConfiguracionStation() {
   const [formLogin, setFormLogin] = useState('');
   const [formRol, setFormRol] = useState<number>(1);
   const [formContrasena, setFormContrasena] = useState('');
+  const [modalUsuarioError, setModalUsuarioError] = useState<string | null>(null);
+  const [guardandoUsuario, setGuardandoUsuario] = useState(false);
 
   useEffect(() => {
     let vigente = true;
@@ -115,28 +143,38 @@ export default function ConfiguracionStation() {
   });
 
   const abrirModalUsuario = (u?: Usuario) => {
+    const rolInicial = u?.id_rol ?? 1;
     setUsuarioEditando(u ?? null);
-    setFormNomina(u?.nomina ?? '');
+    setFormNomina(u ? u.nomina : generarNominaPorRol(rolInicial, usuarios));
     setFormNombre(u?.nombre_completo ?? '');
     setFormLogin(u?.usuario_login ?? '');
-    setFormRol(u?.id_rol ?? 1);
+    setFormRol(rolInicial);
     setFormContrasena('');
+    setModalUsuarioError(null);
     setModalUsuario(true);
   };
 
   const guardarUsuarioModal = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalUsuarioError(null);
+    setGuardandoUsuario(true);
     const datos = { nomina: formNomina.trim(), nombre_completo: formNombre.trim(), usuario_login: formLogin.trim(), id_rol: formRol };
     const res = usuarioEditando
       ? await adminApi.actualizarUsuario(usuarioEditando.id, { ...datos, ...(formContrasena ? { contrasena: formContrasena } : {}) })
       : await adminApi.crearUsuario({ ...datos, contrasena: formContrasena });
+    setGuardandoUsuario(false);
     if (!res.ok) {
-      avisar('err', res.error);
+      setModalUsuarioError(res.error);
       return;
     }
-    avisar('ok', usuarioEditando ? `Usuario ${datos.usuario_login} actualizado.` : `Usuario ${datos.usuario_login} creado.`);
     setModalUsuario(false);
     setVersionUsuarios((v) => v + 1);
+    avisar(
+      'ok',
+      usuarioEditando
+        ? `Usuario ${datos.usuario_login} (${datos.nomina}) actualizado correctamente.`
+        : `Usuario ${datos.usuario_login} (${datos.nomina}) creado correctamente.`
+    );
   };
 
   const cambiarEstadoUsuario = async (u: Usuario) => {
@@ -360,10 +398,10 @@ export default function ConfiguracionStation() {
         <div style={{ display: 'flex', gap: '0.5rem', borderBottom: '2px solid var(--border-default)', paddingBottom: '0.5rem', flexWrap: 'wrap' }}>
           {[
             { id: 'dashboard', label: '1. Monitoreo del sistema' },
-            { id: 'usuarios', label: '2. Gestión de Usuarios (P-37)' },
-            { id: 'catalogos', label: '3. Catálogos Maestros (P-38)' },
-            { id: 'parametros', label: '4. Configuración Parámetros (P-39)' },
-            { id: 'bitacora', label: '5. Bitácora / Auditoría (RN-12)' },
+            { id: 'usuarios', label: '2. Gestión de Usuarios' },
+            { id: 'catalogos', label: '3. Catálogos Maestros' },
+            { id: 'parametros', label: '4. Configuración Parámetros' },
+            { id: 'bitacora', label: '5. Bitácora / Auditoría' },
             { id: 'respaldos', label: '6. Respaldos Manual' },
           ].map((tab) => (
             <button
@@ -434,7 +472,7 @@ export default function ConfiguracionStation() {
         {pestaña === 'usuarios' && (
           <div className="panel">
             <div className="panel-header">
-              <span className="panel-title">CONTROL DE ACCESOS (USUARIOS DEL SISTEMA - P-37)</span>
+              <span className="panel-title">CONTROL DE ACCESOS (USUARIOS DEL SISTEMA)</span>
               <span className="badge badge-accent">{usuarios.length} USUARIOS</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', padding: '0.75rem 1rem', borderBottom: '1px solid var(--border-default)', background: 'var(--bg-surface-elevated)' }}>
@@ -504,7 +542,7 @@ export default function ConfiguracionStation() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.5rem' }}>
             <div className="panel">
               <div className="panel-header">
-                <span className="panel-title">CONFIGURACIÓN DE MODO MANTENIMIENTO (RNF-07, P-39)</span>
+                <span className="panel-title">CONFIGURACIÓN DE MODO MANTENIMIENTO</span>
                 <span className={`badge ${modoMantenimiento ? 'badge-danger' : 'badge-ok'}`}>{modoMantenimiento ? 'EN MANTENIMIENTO' : 'OPERATIVO'}</span>
               </div>
               <div className="panel-body">
@@ -567,7 +605,7 @@ export default function ConfiguracionStation() {
         {pestaña === 'catalogos' && (
           <div className="panel">
             <div className="panel-header">
-              <span className="panel-title">CATÁLOGOS GLOBALES (DATOS MAESTROS - P-38)</span>
+              <span className="panel-title">CATÁLOGOS GLOBALES (DATOS MAESTROS)</span>
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                 {(
                   [
@@ -648,7 +686,7 @@ export default function ConfiguracionStation() {
         {pestaña === 'bitacora' && (
           <div className="panel">
             <div className="panel-header">
-              <span className="panel-title">HISTORIAL DE MOVIMIENTOS (BITÁCORA - RN-12, BD-15)</span>
+              <span className="panel-title">HISTORIAL DE MOVIMIENTOS (BITÁCORA DE AUDITORÍA)</span>
               <span className="badge badge-accent">{bitacora.total} EVENTOS</span>
             </div>
             <div style={{ display: 'flex', gap: '0.75rem', padding: '0.75rem 1rem', borderBottom: '1px solid var(--border-default)', background: 'var(--bg-surface-elevated)', flexWrap: 'wrap', alignItems: 'end' }}>
@@ -816,9 +854,24 @@ export default function ConfiguracionStation() {
               </button>
             </div>
             <form onSubmit={guardarUsuarioModal} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {modalUsuarioError && (
+                <div
+                  style={{
+                    padding: '0.65rem 0.9rem',
+                    background: 'var(--danger-bg)',
+                    color: 'var(--danger)',
+                    border: '1px solid var(--danger-border)',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ERROR] {modalUsuarioError}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
                 <div className="form-group">
-                  <label className="form-label">NÓMINA</label>
+                  <label className="form-label">NÓMINA (AUTO POR PUESTO)</label>
                   <input type="text" required className="form-input" value={formNomina} onChange={(e) => setFormNomina(e.target.value)} />
                 </div>
                 <div className="form-group">
@@ -833,18 +886,28 @@ export default function ConfiguracionStation() {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
                 <div className="form-group">
                   <label className="form-label">ROL (PERMISOS)</label>
-                  <select className="form-select" value={formRol} onChange={(e) => setFormRol(Number(e.target.value))}>
+                  <select
+                    className="form-select"
+                    value={formRol}
+                    onChange={(e) => {
+                      const nuevoRol = Number(e.target.value);
+                      setFormRol(nuevoRol);
+                      if (!usuarioEditando) {
+                        setFormNomina(generarNominaPorRol(nuevoRol, usuarios));
+                      }
+                    }}
+                  >
                     {Object.entries(NOMBRES_ROLES).map(([id, name]) => (
                       <option key={id} value={id}>{name}</option>
                     ))}
                   </select>
                 </div>
                 <div className="form-group">
-                  <label className="form-label">{usuarioEditando ? 'NUEVA CONTRASEÑA (OPCIONAL)' : 'CONTRASEÑA (MÍNIMO 8)'}</label>
+                  <label className="form-label">{usuarioEditando ? 'NUEVA CONTRASEÑA (OPCIONAL)' : 'CONTRASEÑA (MÍNIMO 6)'}</label>
                   <input
                     type="password"
                     required={!usuarioEditando}
-                    minLength={8}
+                    minLength={6}
                     autoComplete="new-password"
                     className="form-input"
                     value={formContrasena}
@@ -854,7 +917,9 @@ export default function ConfiguracionStation() {
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
                 <button type="button" onClick={() => setModalUsuario(false)} className="btn btn-outline">CANCELAR</button>
-                <button type="submit" className="btn btn-yellow">GUARDAR</button>
+                <button type="submit" disabled={guardandoUsuario} className="btn btn-yellow">
+                  {guardandoUsuario ? 'GUARDANDO…' : 'GUARDAR'}
+                </button>
               </div>
             </form>
           </div>
