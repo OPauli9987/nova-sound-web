@@ -5,6 +5,49 @@ import {
   CATALOGO_MODELOS,
   CATALOGO_COLORES,
 } from '../context/PlantaContext';
+import { hoyLocal, utcTextoALocal } from '../utils/fechas';
+
+const FILAS_POR_PAGINA = 8;
+
+// Fecha local (AAAA-MM-DD) de una marca de tiempo de la BD que viene en UTC
+const diaLocal = (marca?: string | null): string => (marca ? utcTextoALocal(marca).substring(0, 10) : '');
+
+const esc = (v: unknown): string =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+
+// Etiqueta de caja lista para imprimir (ventana aparte, se manda a la impresora al abrir)
+function escribirEtiqueta(
+  ventana: Window,
+  caja: { codigo_caja: string; cliente_nombre?: string; modelo_nombre?: string; color_nombre?: string; capacidad: number },
+  series: string[]
+) {
+  const filas = series.map((n, i) => `<tr><td>${i + 1}</td><td>${esc(n)}</td></tr>`).join('');
+  ventana.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Etiqueta ${esc(caja.codigo_caja)}</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:16px;color:#000}
+  .etq{border:3px solid #000;padding:14px;width:380px}
+  h1{margin:0 0 4px;font-size:22px;letter-spacing:1px}
+  .folio{font-family:monospace;font-size:30px;font-weight:800;margin:6px 0 10px}
+  .fila{display:flex;justify-content:space-between;font-size:14px;margin:3px 0;border-bottom:1px solid #999;padding-bottom:3px}
+  table{width:100%;border-collapse:collapse;margin-top:10px;font-size:12px}
+  td,th{border:1px solid #000;padding:2px 6px;text-align:left}
+  .sello{margin-top:10px;text-align:center;font-weight:800;font-size:13px;border:2px dashed #000;padding:4px}
+  @media print{body{padding:0}}
+</style></head><body><div class="etq">
+  <h1>NOVA SOUND</h1>
+  <div class="folio">${esc(caja.codigo_caja)}</div>
+  <div class="fila"><span>Cliente</span><strong>${esc(caja.cliente_nombre)}</strong></div>
+  <div class="fila"><span>Modelo</span><strong>${esc(caja.modelo_nombre)}</strong></div>
+  <div class="fila"><span>Color</span><strong>${esc(caja.color_nombre)}</strong></div>
+  <div class="fila"><span>Piezas</span><strong>${series.length} / ${caja.capacidad}</strong></div>
+  <div class="fila"><span>Sellada</span><strong>${esc(new Date().toLocaleString('es-MX'))}</strong></div>
+  <table><thead><tr><th>#</th><th>Número de serie</th></tr></thead><tbody>${filas}</tbody></table>
+  <div class="sello">CAJA CERRADA Y SELLADA</div>
+</div></body></html>`);
+  ventana.document.close();
+  ventana.focus();
+  setTimeout(() => ventana.print(), 300);
+}
 
 export default function EmpaqueStation() {
   const {
@@ -62,8 +105,31 @@ export default function EmpaqueStation() {
       (c.cliente_nombre || '').toLowerCase().includes(q) ||
       (c.modelo_nombre || '').toLowerCase().includes(q);
     const coincideEstado = filtroEstadoCaja === 'Todos' || c.estado === filtroEstadoCaja;
-    return coincideTexto && coincideEstado;
+    // Con fecha elegida: cajas creadas o cerradas ese día (hora local)
+    const coincideFecha =
+      !filtroFechaCaja || diaLocal(c.fecha_creacion) === filtroFechaCaja || diaLocal(c.fecha_cierre) === filtroFechaCaja;
+    return coincideTexto && coincideEstado && coincideFecha;
   });
+
+  const totalPaginasConsultar = Math.max(1, Math.ceil(cajasFiltradas.length / FILAS_POR_PAGINA));
+  const paginaConsultarOk = Math.min(paginaConsultar, totalPaginasConsultar);
+  const cajasConsultarPagina = cajasFiltradas.slice(
+    (paginaConsultarOk - 1) * FILAS_POR_PAGINA,
+    paginaConsultarOk * FILAS_POR_PAGINA
+  );
+
+  const totalPaginasBitacora = Math.max(1, Math.ceil(cajas.length / FILAS_POR_PAGINA));
+  const paginaBitacoraOk = Math.min(paginaBitacora, totalPaginasBitacora);
+  const cajasBitacoraPagina = cajas.slice((paginaBitacoraOk - 1) * FILAS_POR_PAGINA, paginaBitacoraOk * FILAS_POR_PAGINA);
+
+  // Contadores de la bitácora: solo lo de hoy (hora local de la planta)
+  const hoy = hoyLocal();
+  const cajasCreadasHoy = cajas.filter((c) => diaLocal(c.fecha_creacion) === hoy).length;
+  const cajasCerradasHoy = cajas.filter((c) => c.estado === 'Cerrada' && diaLocal(c.fecha_cierre) === hoy).length;
+  const reaperturasHoy = solicitudesAutorizacion.filter(
+    (s) => s.tipo === 'REAPERTURA_CAJA' && diaLocal(s.fecha_solicitud) === hoy
+  ).length;
+  const cajaActualCerrada = cajaActual?.estado === 'Cerrada';
 
   const exportingCsv = () => {
     const headers = 'Folio,Cliente,Modelo,Color,Piezas,Capacidad,Estado\n';
@@ -123,25 +189,49 @@ export default function EmpaqueStation() {
     }
   };
 
-  const handleCerrar = async () => {
+  const handleCerrar = async (imprimir = false) => {
     if (!puedeEmpacar) {
       setMensaje({ tipo: 'err', texto: 'Su rol actual es de solo lectura en Empaque (RN-14).' });
       return;
     }
     if (!cajaActual) return;
-    const res = await cerrarCaja(cajaActual.id);
+    if (ocupacion === 0) {
+      setMensaje({ tipo: 'err', texto: 'La caja está vacía: empaque al menos una unidad antes de cerrarla.' });
+      return;
+    }
+    // La ventana de la etiqueta se abre en el mismo clic para que el navegador no la bloquee
+    const ventana = imprimir ? window.open('', '_blank', 'width=480,height=700') : null;
+    const caja = cajaActual;
+    const series = detallesDeCaja.map((d) => d.numero_serie);
+    const res = await cerrarCaja(caja.id);
     if (res.ok) {
-      setMensaje({ tipo: 'ok', texto: `Caja ${cajaActual.codigo_caja} cerrada y sellada` });
+      if (ventana) {
+        escribirEtiqueta(ventana, caja, series);
+        setMensaje({ tipo: 'ok', texto: `Caja ${caja.codigo_caja} cerrada y sellada. Etiqueta enviada a impresión.` });
+      } else if (imprimir) {
+        setMensaje({
+          tipo: 'err',
+          texto: `Caja ${caja.codigo_caja} cerrada, pero el navegador bloqueó la ventana de la etiqueta. Permita ventanas emergentes para imprimir.`,
+        });
+      } else {
+        setMensaje({ tipo: 'ok', texto: `Caja ${caja.codigo_caja} cerrada y sellada` });
+      }
     } else {
+      ventana?.close();
       setMensaje({ tipo: 'err', texto: res.error || 'Error al cerrar caja' });
     }
   };
 
   const handleSolicitarReapertura = async () => {
     if (!cajaActual) return;
+    if (cajaActual.estado !== 'Cerrada') {
+      setMensaje({ tipo: 'err', texto: `La caja ${cajaActual.codigo_caja} está abierta: no necesita reapertura.` });
+      setModalReapertura(false);
+      return;
+    }
     const res = await solicitarReaperturaCaja(cajaActual.id, motivoReapertura);
     if (res.ok) {
-      setMensaje({ tipo: 'ok', texto: `Solicitud de reapertura enviada al supervisor de almacén` });
+      setMensaje({ tipo: 'ok', texto: `Solicitud de reapertura de ${cajaActual.codigo_caja} enviada al supervisor de almacén` });
       setModalReapertura(false);
       setMotivoReapertura('');
     } else {
@@ -246,7 +336,7 @@ export default function EmpaqueStation() {
                     placeholder="Ej. CAJ-2026-..."
                     className="form-input"
                     value={filtroCaja}
-                    onChange={(e) => setFiltroCaja(e.target.value)}
+                    onChange={(e) => { setFiltroCaja(e.target.value); setPaginaConsultar(1); }}
                   />
                 </div>
                 <div className="form-group">
@@ -255,7 +345,7 @@ export default function EmpaqueStation() {
                     type="date"
                     className="form-input"
                     value={filtroFechaCaja}
-                    onChange={(e) => setFiltroFechaCaja(e.target.value)}
+                    onChange={(e) => { setFiltroFechaCaja(e.target.value); setPaginaConsultar(1); }}
                   />
                 </div>
                 <div className="form-group">
@@ -263,7 +353,7 @@ export default function EmpaqueStation() {
                   <select
                     className="form-select"
                     value={filtroEstadoCaja}
-                    onChange={(e) => setFiltroEstadoCaja(e.target.value)}
+                    onChange={(e) => { setFiltroEstadoCaja(e.target.value); setPaginaConsultar(1); }}
                   >
                     <option value="Todos">Todos</option>
                     <option value="Abierta">Abierta</option>
@@ -300,7 +390,7 @@ export default function EmpaqueStation() {
                       </tr>
                     </thead>
                     <tbody>
-                      {cajasFiltradas.map((c) => (
+                      {cajasConsultarPagina.map((c) => (
                         <tr
                           key={c.id}
                           onClick={() => setCajaSeleccionadaId(c.id)}
@@ -337,6 +427,13 @@ export default function EmpaqueStation() {
                           </td>
                         </tr>
                       ))}
+                      {cajasFiltradas.length === 0 && (
+                        <tr>
+                          <td colSpan={6} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-muted)' }}>
+                            Sin cajas con esos filtros
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -351,12 +448,12 @@ export default function EmpaqueStation() {
                   }}
                 >
                   <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
-                    {[1, 2, 3, 4].map((p) => (
+                    {Array.from({ length: totalPaginasConsultar }, (_, i) => i + 1).map((p) => (
                       <button
                         key={p}
                         type="button"
                         onClick={() => setPaginaConsultar(p)}
-                        className={`btn ${paginaConsultar === p ? 'btn-yellow' : 'btn-outline'}`}
+                        className={`btn ${paginaConsultarOk === p ? 'btn-yellow' : 'btn-outline'}`}
                         style={{ height: '1.8rem', minWidth: '1.8rem', padding: '0 0.45rem', fontSize: '0.7rem' }}
                       >
                         {p}
@@ -366,7 +463,8 @@ export default function EmpaqueStation() {
                   <button
                     type="button"
                     className="btn btn-carbon"
-                    disabled={!puedeSolicitarReapertura}
+                    disabled={!puedeSolicitarReapertura || !cajaActualCerrada}
+                    title={cajaActualCerrada ? undefined : 'Seleccione una caja cerrada en la tabla'}
                     onClick={() => setModalReapertura(true)}
                   >
                     SOLICITAR REAPERTURA
@@ -390,19 +488,19 @@ export default function EmpaqueStation() {
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '0.6rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
                     <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>Cajas Abiertas Hoy:</span>
                     <strong style={{ fontFamily: 'var(--font-mono)', color: 'var(--ok)' }}>
-                      {cajas.filter((c) => c.estado === 'Abierta').length}
+                      {cajasCreadasHoy}
                     </strong>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '0.6rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
                     <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>Cajas Cerradas Hoy:</span>
                     <strong style={{ fontFamily: 'var(--font-mono)', color: 'var(--info)' }}>
-                      {cajas.filter((c) => c.estado === 'Cerrada').length}
+                      {cajasCerradasHoy}
                     </strong>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '0.6rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-default)' }}>
                     <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>Solicitudes de Reapertura:</span>
                     <strong style={{ fontFamily: 'var(--font-mono)', color: 'var(--warn)' }}>
-                      {solicitudesAutorizacion.length}
+                      {reaperturasHoy}
                     </strong>
                   </div>
                   <button type="button" onClick={exportingCsv} className="btn btn-yellow">
@@ -431,7 +529,7 @@ export default function EmpaqueStation() {
                       </tr>
                     </thead>
                     <tbody>
-                      {cajas.map((c) => (
+                      {cajasBitacoraPagina.map((c) => (
                         <tr key={c.id}>
                           <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{c.codigo_caja}</td>
                           <td>{c.cliente_nombre}</td>
@@ -457,12 +555,12 @@ export default function EmpaqueStation() {
                     background: 'var(--bg-surface-elevated)',
                   }}
                 >
-                  {[1, 2, 3, 4].map((p) => (
+                  {Array.from({ length: totalPaginasBitacora }, (_, i) => i + 1).map((p) => (
                     <button
                       key={p}
                       type="button"
                       onClick={() => setPaginaBitacora(p)}
-                      className={`btn ${paginaBitacora === p ? 'btn-yellow' : 'btn-outline'}`}
+                      className={`btn ${paginaBitacoraOk === p ? 'btn-yellow' : 'btn-outline'}`}
                       style={{ height: '1.8rem', minWidth: '1.8rem', padding: '0 0.45rem', fontSize: '0.7rem' }}
                     >
                       {p}
@@ -528,7 +626,7 @@ export default function EmpaqueStation() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleCerrar}
+                    onClick={() => handleCerrar(true)}
                     disabled={!puedeEmpacar || !cajaActual || ocupacion === 0 || cajaActual.estado === 'Cerrada'}
                     className="btn btn-carbon"
                   >
@@ -667,20 +765,12 @@ export default function EmpaqueStation() {
                   <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
                     <button
                       type="button"
-                      onClick={handleCerrar}
+                      onClick={() => handleCerrar(false)}
                       disabled={!puedeEmpacar || ocupacion === 0}
                       className="btn btn-carbon"
                       style={{ flex: 1 }}
                     >
                       CERRAR Y SELLAR CAJA
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!puedeSolicitarReapertura}
-                      onClick={() => setModalReapertura(true)}
-                      className="btn btn-outline"
-                    >
-                      REAPERTURA
                     </button>
                   </div>
                 </form>
