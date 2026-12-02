@@ -135,6 +135,13 @@ export class CajasService {
       throw err;
     }
 
+    // Una caja vacía no se sella: no hay nada que enviar ni etiquetar
+    if (Number(caja.piezas_actuales || 0) === 0) {
+      const err = new Error(`La caja ${caja.codigo_caja} está vacía. Empaque al menos una unidad antes de cerrarla.`);
+      (err as any).statusCode = 400;
+      throw err;
+    }
+
     return this.repo.cerrar(id, idUsuarioCierra);
   }
 
